@@ -215,6 +215,55 @@ async def test_feedback_failure_retains_native_correlation_without_resending(
         await adapter.stop()
 
 
+@pytest.mark.parametrize(
+    ("native_state", "feedback_type", "resolved"),
+    [
+        (26, DeferredHandoffCompleted, "committed"),
+        (28, DeferredHandoffCompleted, "committed"),
+        (24, DeferredHandoffFailed, "rejected"),
+    ],
+)
+async def test_unconfirmed_feedback_survives_restart_without_resending(
+    config, context, native_state, feedback_type, resolved
+):
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(rendered(attempt()))
+        await adapter._flush()
+        session.messages[10]["state"] = native_state
+        ctx.report_delivery_feedback.return_value = "unconfirmed"
+        await adapter._flush()
+        first = ctx.report_delivery_feedback.call_args.args[0]
+        assert isinstance(first, feedback_type)
+        rows = adapter.journal.rows()
+        assert len(rows) == 1
+        assert rows[0]["native"] == 10
+        expected_status = {26: "smtp_accepted", 28: "read", 24: "native_failed"}
+        assert rows[0]["status"] == expected_status[native_state]
+        await adapter._flush()
+        assert ctx.report_delivery_feedback.call_args.args[0] == first
+        assert adapter.journal.rows() == rows
+    finally:
+        await adapter.stop()
+
+    restarted = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: restarted)
+    await adapter.start(ctx)
+    try:
+        ctx.report_delivery_feedback.return_value = resolved
+        await adapter._flush()
+        assert ctx.report_delivery_feedback.await_count == 3
+        assert ctx.report_delivery_feedback.call_args.args[0] == first
+        assert len(session.sent) == 1
+        assert not restarted.sent
+        assert not adapter.journal.rows()
+    finally:
+        await adapter.stop()
+
+
 async def test_uncertain_native_submission_is_abandoned_without_retry(config, context):
     ctx, _ = context
     session = NativeSession(config)
@@ -593,3 +642,21 @@ async def test_failed_download_retries_with_pacing_and_preserves_later_messages(
         assert context[0].admit_inbound.await_count == 2
     finally:
         await adapter.stop()
+
+
+@pytest.mark.parametrize("status", ["native_failed", "smtp_accepted", "read"])
+def test_terminal_journal_evidence_survives_reopening(config, status):
+    journal = Journal(config.state_dir, "profile")
+    try:
+        journal.enqueue(attempt(), 10, "one", 1)
+        journal.update(journal.identity(attempt()), status, 12)
+        expected = journal.rows()
+        assert expected[0]["status"] == status
+        assert expected[0]["native"] == 12
+    finally:
+        journal.close()
+    reopened = Journal(config.state_dir, "profile")
+    try:
+        assert reopened.rows() == expected
+    finally:
+        reopened.close()

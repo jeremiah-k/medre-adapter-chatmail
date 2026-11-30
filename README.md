@@ -175,9 +175,10 @@ backing up state.
   after the native core confirms outgoing-server acceptance; recipient delivery
   and reading remain unconfirmed without separate MDN evidence. Neither claims
   relay acceptance or bridge confidentiality.
-- Retain exact attempt/native-ID correlation until core accepts delivery feedback.
-  Recover correlated native jobs without resending. Abandon unsent or uncertain
-  work recovered across a restart, requiring inspection before an explicit retry.
+- Retain the attempt, native ID, and terminal observation while core reports
+  unconfirmed feedback persistence. After restart, retry the same feedback
+  without another send. Abandon recovered work whose submission is unconfirmed
+  and inspect the native outcome before an explicit retry.
 - Expose encryption/signature observations in native metadata, alongside the
   sender's chatmail address, native send/receive timestamps and validated
   conversation facts; attribution carries the address as the sender handle.
