@@ -2,6 +2,8 @@
 
 The Chatmail adapter for MEDRE.
 
+Use the [Chatmail setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/chatmail.md) for the setup and verification sequence.
+
 ## Install
 
 Use [uv](https://docs.astral.sh/uv/getting-started/installation/) to install
@@ -96,7 +98,6 @@ Save a private `connections.yaml` using the accepted chat IDs from `chats`:
 adapters:
   chatmail:
     mail:
-      adapter_kind: real
       account_id: 1
       chats: [12]
       origin_label: Chatmail
