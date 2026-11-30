@@ -55,6 +55,11 @@ CAPABILITIES = AdapterCapabilities(
 )
 
 
+# Native terminal observations are retained in the journal before reporting
+# them, so a feedback retry never depends on the message still existing.
+_NATIVE_TERMINAL_STATES = {24: "native_failed", 26: "smtp_accepted", 28: "read"}
+
+
 def validate_payload(
     result: RenderingResult, config: ChatmailConfig
 ) -> tuple[int, str, str | None, str | None, str | None]:
@@ -554,25 +559,7 @@ class ChatmailAdapter(AdapterContract):
                         journal.update, row["identity"], "pending", message_id
                     )
                     row["status"], row["native"] = "pending", message_id
-            if row["status"] == "rejected":
-                feedback = DeferredHandoffFailed(
-                    attempt_provenance=provenance,
-                    outcome="permanent_failed",
-                    error="Chatmail destination is not configured or has no eligible contacts",
-                )
-            elif row["status"] == "expired":
-                feedback = DeferredHandoffFailed(
-                    attempt_provenance=provenance,
-                    outcome="abandoned",
-                    error="Chatmail queued attempt expired before native submission; message was not sent",
-                )
-            elif row["status"] in {"submitting", "abandoned"}:
-                feedback = DeferredHandoffFailed(
-                    attempt_provenance=provenance,
-                    outcome="abandoned",
-                    error="Native submission outcome is uncertain; inspect Chatmail before resending",
-                )
-            else:
+            if row["status"] == "pending":
                 try:
                     snapshot = await session.call(
                         "get_message", self.config.account_id, row["native"]
@@ -591,40 +578,68 @@ class ChatmailAdapter(AdapterContract):
                     raise AdapterPermanentError(
                         "Chatmail queued message identity does not match its attempt"
                     )
-                state = snapshot.get("state")
-                if state in {26, 28}:
-                    # Native evidence is state-differentiated: 26 (OutDelivered)
-                    # confirms only outgoing-server handoff; recipient delivery
-                    # and reading remain unconfirmed. 28 (OutMdnRcvd) carries
-                    # a native MDN read receipt. Neither implies bridge-level
-                    # confidentiality or relay acceptance.
-                    note = (
-                        "Chatmail reports SMTP acceptance and native delivery; "
-                        "reading was confirmed by a native MDN (read receipt)"
-                        if state == 28
-                        else "Chatmail reports acceptance by the outgoing SMTP "
-                        "server; recipient delivery and reading are unconfirmed"
-                    )
-                    feedback = DeferredHandoffCompleted(
-                        attempt_provenance=provenance,
-                        handoff=AdapterHandoffResult(
-                            disposition="transport_handoff",
-                            confirmation_level="remote_service",
-                            native_message_id=native_id(self._profile, row["native"]),
-                            native_channel_id=str(row["chat"]),
-                            note=note,
-                        ),
-                    )
-                elif state == 24:
-                    feedback = DeferredHandoffFailed(
-                        attempt_provenance=provenance,
-                        outcome="permanent_failed",
-                        error="Chatmail reports terminal native send failure",
-                    )
-                else:
+                terminal_state = _NATIVE_TERMINAL_STATES.get(snapshot.get("state"))
+                if terminal_state is None:
                     continue
-            await report(feedback)
-            await asyncio.to_thread(journal.remove, row["identity"])
+                await asyncio.to_thread(
+                    journal.update, row["identity"], terminal_state, row["native"]
+                )
+                row["status"] = terminal_state
+
+            if row["status"] == "rejected":
+                feedback = DeferredHandoffFailed(
+                    attempt_provenance=provenance,
+                    outcome="permanent_failed",
+                    error="Chatmail destination is not configured or has no eligible contacts",
+                )
+            elif row["status"] == "expired":
+                feedback = DeferredHandoffFailed(
+                    attempt_provenance=provenance,
+                    outcome="abandoned",
+                    error="Chatmail queued attempt expired before native submission; message was not sent",
+                )
+            elif row["status"] in {"submitting", "abandoned"}:
+                feedback = DeferredHandoffFailed(
+                    attempt_provenance=provenance,
+                    outcome="abandoned",
+                    error="Native submission outcome is uncertain; inspect Chatmail before resending",
+                )
+            elif row["status"] in {"smtp_accepted", "read"}:
+                # Native evidence is state-differentiated: 26 (OutDelivered)
+                # confirms only outgoing-server handoff; recipient delivery
+                # and reading remain unconfirmed. 28 (OutMdnRcvd) carries
+                # a native MDN read receipt. Neither implies bridge-level
+                # confidentiality or relay acceptance.
+                note = (
+                    "Chatmail reports SMTP acceptance and native delivery; "
+                    "reading was confirmed by a native MDN (read receipt)"
+                    if row["status"] == "read"
+                    else "Chatmail reports acceptance by the outgoing SMTP "
+                    "server; recipient delivery and reading are unconfirmed"
+                )
+                feedback = DeferredHandoffCompleted(
+                    attempt_provenance=provenance,
+                    handoff=AdapterHandoffResult(
+                        disposition="transport_handoff",
+                        confirmation_level="remote_service",
+                        native_message_id=native_id(self._profile, row["native"]),
+                        native_channel_id=str(row["chat"]),
+                        note=note,
+                    ),
+                )
+            elif row["status"] == "native_failed":
+                feedback = DeferredHandoffFailed(
+                    attempt_provenance=provenance,
+                    outcome="permanent_failed",
+                    error="Chatmail reports terminal native send failure",
+                )
+            else:
+                raise AdapterPermanentError("Unrecognized Chatmail journal state")
+            # Older cores return None. The acknowledgement-aware core can
+            # explicitly leave persistence unresolved without invalidating the
+            # native fact. Let the normal polling loop report that fact again.
+            if await report(feedback) != "unconfirmed":
+                await asyncio.to_thread(journal.remove, row["identity"])
 
     async def _run(self) -> None:
         epoch = self._health_epoch

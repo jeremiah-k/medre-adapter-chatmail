@@ -215,6 +215,48 @@ async def test_feedback_failure_retains_native_correlation_without_resending(
         await adapter.stop()
 
 
+@pytest.mark.parametrize(
+    ("native_state", "feedback_type", "resolved"),
+    [
+        (26, DeferredHandoffCompleted, "committed"),
+        (28, DeferredHandoffCompleted, "committed"),
+        (24, DeferredHandoffFailed, "rejected"),
+    ],
+)
+async def test_unconfirmed_feedback_survives_restart_without_resending(
+    config, context, native_state, feedback_type, resolved
+):
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(rendered(attempt()))
+        await adapter._flush()
+        session.messages[10]["state"] = native_state
+        ctx.report_delivery_feedback.return_value = "unconfirmed"
+        await adapter._flush()
+        first = ctx.report_delivery_feedback.call_args.args[0]
+        assert isinstance(first, feedback_type)
+        assert len(adapter.journal.rows()) == 1
+    finally:
+        await adapter.stop()
+
+    restarted = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: restarted)
+    await adapter.start(ctx)
+    try:
+        ctx.report_delivery_feedback.return_value = resolved
+        await adapter._flush()
+        assert ctx.report_delivery_feedback.await_count == 2
+        assert ctx.report_delivery_feedback.call_args.args[0] == first
+        assert len(session.sent) == 1
+        assert not restarted.sent
+        assert not adapter.journal.rows()
+    finally:
+        await adapter.stop()
+
+
 async def test_uncertain_native_submission_is_abandoned_without_retry(config, context):
     ctx, _ = context
     session = NativeSession(config)
