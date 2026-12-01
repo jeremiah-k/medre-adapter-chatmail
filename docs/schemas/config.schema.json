@@ -61,7 +61,7 @@
       "type": "string"
     },
     "relay_prefix": {
-      "type": "string"
+      "type": ["string", "null"]
     },
     "native_sender_attribution": {
       "type": "boolean",
