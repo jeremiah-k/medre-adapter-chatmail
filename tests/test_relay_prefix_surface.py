@@ -29,10 +29,10 @@ async def relayed_body(config, ctx):
 
 
 async def test_default_relay_prefix_reaches_outbound_body(config):
-    """The stock template shapes attribution and prepends it to the body."""
+    """The composed default tags the origin and names the sender."""
     config = replace(config, relay_prefix=ChatmailConfig("probe").relay_prefix)
     body, outbound = await relayed_body(config, direct_context(origin="Mesh"))
-    assert outbound == "[Mesh] Alice: " + body
+    assert outbound == "Alice: " + body
 
 
 async def test_empty_relay_prefix_yields_bare_body(config):
@@ -48,9 +48,10 @@ async def test_custom_relay_prefix_resolves_both_placeholders(config):
     assert outbound == "Alice via Mesh: " + body
 
 
-def test_relay_prefix_default_template_is_the_documented_shape():
+def test_relay_prefix_default_selects_composed_attribution():
     config = ChatmailConfig("probe").validate()
-    assert config.relay_prefix == "[{origin_label}] {sender}: "
+    assert config.relay_prefix is None
+    assert config.origin_label == ""
 
 
 @pytest.mark.parametrize(
@@ -58,6 +59,7 @@ def test_relay_prefix_default_template_is_the_documented_shape():
     [
         {"relay_prefix": "> {sender}: "},
         {"relay_prefix": ""},
+        {"relay_prefix": None},
     ],
 )
 def test_relay_prefix_accepts_templates_and_disablement(config, updates):
@@ -70,7 +72,6 @@ def test_relay_prefix_accepts_templates_and_disablement(config, updates):
     [
         {"relay_prefix": True},
         {"relay_prefix": 5},
-        {"relay_prefix": None},
     ],
 )
 def test_relay_prefix_refuses_non_text(config, updates):

@@ -76,7 +76,7 @@ class ChatmailConfig:
     max_text_bytes: int = 16384
     max_pending: int = 100
     origin_label: str = ""
-    relay_prefix: str = "[{origin_label}] {sender}: "
+    relay_prefix: str | None = None
     native_sender_attribution: bool = True
 
     def validate(self) -> ChatmailConfig:
@@ -96,15 +96,11 @@ class ChatmailConfig:
             chat_id(str(item))
         if len(set(self.chats)) != len(self.chats):
             raise ValueError("chats must not contain repeated IDs")
-        for name in (
-            "accounts_dir",
-            "state_dir",
-            "rpc_server_path",
-            "origin_label",
-            "relay_prefix",
-        ):
+        for name in ("accounts_dir", "state_dir", "rpc_server_path", "origin_label"):
             if not plain_text(getattr(self, name)):
                 raise ValueError(f"{name} must be valid text")
+        if self.relay_prefix is not None and not plain_text(self.relay_prefix):
+            raise ValueError("relay_prefix must be valid text")
         for name in (
             "rpc_timeout_seconds",
             "poll_interval_seconds",
