@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 license = "MIT"
 classifiers = ["Typing :: Typed"]
 dependencies = [
-  "medre>=0.3.0",
+  "medre>=0.3.1",
   "deltachat-rpc-client==2.69.0",
   "deltachat-rpc-server==2.69.0",
 ]
