@@ -339,6 +339,10 @@ async def test_drain_timeout_stop_surfaces_call_failure_and_restart(config, reti
             timeout=_RESOLUTION_BOUND,
         )
         await asyncio.wait_for(session.stop(timeout=0.05), 8)
+        # Killing the server fails registered requests from the SDK's reader
+        # thread; its wakeup can land shortly after stop() returns under
+        # load, so bound the resolution instead of asserting it inline.
+        await wait_until(lambda: pending.done(), timeout=_RESOLUTION_BOUND)
         assert pending.done()
         assert isinstance(pending.exception(), SessionError)
         assert process.poll() is not None
