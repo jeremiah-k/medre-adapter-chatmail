@@ -108,7 +108,7 @@ recipient received or read the message.
 | `max_text_bytes`            | `16384`                                   | UTF-8 byte budget for rendered outbound text           | Destination text budgets                                      |
 | `max_pending`               | `100`                                     | Adapter-local outbound capacity                        | Bursty outbound traffic                                       |
 | `origin_label`              | empty                                     | Prefix identifying this origin on the other side       | Labeling in mixed bridges                                     |
-| `relay_prefix`              | `[{origin_label}] {sender}: `             | Custom rendering template for relayed text             | Custom presentation                                           |
+| `relay_prefix`              | unset (composed attribution)              | Custom rendering template for relayed text             | Custom presentation                                           |
 | `native_sender_attribution` | `true`                                    | Native sender display attribution on relayed messages  | Presentation changes                                          |
 
 ## Troubleshooting
