@@ -2,7 +2,7 @@
 
 The Chatmail adapter for MEDRE.
 
-Use the [Chatmail setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/chatmail.md) for the setup and verification sequence.
+Use the [Chatmail setup guide](docs/setup.md) for the setup and verification sequence.
 
 ## Install
 
@@ -125,8 +125,7 @@ SMTP handoff is pending. Later correlated `remote_service` feedback confirms
 SMTP-server acceptance, with notes differentiated by native state: the outgoing
 server accepted the message but recipient delivery and reading are unconfirmed,
 or a native MDN (read receipt) confirms reading. For options, overrides, and
-troubleshooting, see the
-[Chatmail setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/chatmail.md).
+troubleshooting, see the [Chatmail setup guide](docs/setup.md).
 
 ## Verify
 
@@ -136,10 +135,8 @@ Confirm the installed adapter and the saved configuration resolve:
 medre adapters check --config connections.yaml
 ```
 
-The setup guide's
-[Verify](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/chatmail.md#verify)
-section shows the bridge checks, delivery evidence levels, and recovery
-behavior.
+The setup guide's [Verify](docs/setup.md#verify) section shows the bridge
+checks, delivery evidence levels, and recovery behavior.
 
 ## Configuration reference
 
