@@ -12,6 +12,10 @@ dependencies = [
   "deltachat-rpc-server==2.69.0",
 ]
 
+[project.urls]
+Repository = "https://github.com/jeremiah-k/medre-adapter-chatmail"
+Documentation = "https://github.com/jeremiah-k/medre-adapter-chatmail/blob/main/docs/setup.md"
+
 [project.scripts]
 medre-chatmail = "medre.adapters.chatmail.cli:main"
 
