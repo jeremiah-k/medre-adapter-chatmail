@@ -161,6 +161,40 @@ def test_profile_environment_overrides_apply_without_a_yaml_file(monkeypatch, tm
     assert not (tmp_path / "home").exists()
 
 
+def test_no_config_rpc_timeout_resolves_the_model_default(monkeypatch, tmp_path):
+    from medre.adapters.chatmail.config import ChatmailConfig
+
+    monkeypatch.setenv("MEDRE_HOME", str(tmp_path / "home"))
+    options = parser().parse_args(["accounts", "--adapter", "mail"])
+    config = selected_config(options)
+    assert config.rpc_timeout_seconds == 30.0
+    assert (
+        config.rpc_timeout_seconds
+        == ChatmailConfig.__dataclass_fields__["rpc_timeout_seconds"].default
+    )
+
+
+def test_config_file_rpc_timeout_stays_consistent(monkeypatch, tmp_path):
+    monkeypatch.setenv("MEDRE_HOME", str(tmp_path / "home"))
+    omitted = tmp_path / "omitted.yaml"
+    omitted.write_text("adapters:\n  chatmail:\n    mail:\n      account_id: 2\n")
+    options = parser().parse_args(
+        ["accounts", "--adapter", "mail", "--config", str(omitted)]
+    )
+    config = selected_config(options)
+    assert config.account_id == 2
+    assert config.rpc_timeout_seconds == 30.0
+    explicit = tmp_path / "explicit.yaml"
+    explicit.write_text(
+        "adapters:\n  chatmail:\n    mail:\n      rpc_timeout_seconds: 7.5\n"
+    )
+    options = parser().parse_args(
+        ["accounts", "--adapter", "mail", "--config", str(explicit)]
+    )
+    config = selected_config(options)
+    assert config.rpc_timeout_seconds == 7.5
+
+
 @pytest.mark.parametrize(
     "error", [ValueError("private-qr-value"), RuntimeError("private-password-value")]
 )
