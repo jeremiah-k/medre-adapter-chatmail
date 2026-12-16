@@ -70,7 +70,23 @@ selects its profile and account, including environment overrides.
 
 ## Verify
 
-After adding another adapter instance, run:
+A bridge needs two enabled adapter instances in one private file. A
+single-instance input is refused with "Two enabled adapter instances are
+required", and the `connections.yaml` fragment above holds one connection:
+add the second adapter's connection block to that file first, following its
+setup guide. Chatmail declares no native-setup form, so its block is
+hand-authored. When the second adapter declares an offline native-setup form,
+extend the draft into a new file instead; guided commands never overwrite and
+`config native` requires an interactive terminal:
+
+```bash
+medre config native --transport PROVIDER --adapter-id NEW_ID \
+  --config connections.yaml --output connections-2.yaml
+```
+
+Pass whichever file now holds both instances to `config bridge`, then
+check, plan, and run the saved draft. Use `connections-2.yaml` in place of
+`connections.yaml` below if you extended the draft:
 
 ```bash
 medre config bridge --config connections.yaml --output bridge.yaml

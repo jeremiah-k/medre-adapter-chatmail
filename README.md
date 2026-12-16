@@ -115,8 +115,11 @@ uv run --locked medre routes plan --config connections.yaml
 
 Both commands run entirely offline against the typed configuration model.
 This fragment describes one connection, not a complete bridge: its route plan
-has no delivery legs until a second adapter and explicit routes are added.
-Use `medre config bridge` to construct those legs, then run both checks again.
+has no delivery legs until a second enabled adapter instance shares the file
+and explicit routes are added. Add that connection block per the provider's
+setup guide — or extend the draft with `medre config native` when that
+provider declares an offline native form — then use `medre config bridge` to
+construct those legs and run both checks again.
 Neither a valid config nor a nonempty route plan proves peer delivery.
 `medre smoke` exercises the SDK-free fake only; real configurations are
 rejected by fake smoke. An initial `deferred` result with `local_queue`
