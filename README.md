@@ -147,7 +147,8 @@ the bridge. Explicit `accounts_dir`, `state_dir` and `rpc_server_path` overrides
 are available for existing profiles and native server installations.
 
 Profiles default to MEDRE's instance state directory, under
-`adapters/mail/chatmail/accounts`. `MEDRE_HOME` and the usual XDG paths are
+`adapters/{adapter-id}/chatmail/accounts` — `adapters/mail/chatmail/accounts`
+for the `--adapter mail` examples. `MEDRE_HOME` and the usual XDG paths are
 honored. Use the same `--adapter` and `--accounts-dir` options for setup and
 runtime configuration. Once a runtime YAML exists, `--config bridge.yaml
 --adapter mail` selects its profile and account directly, including for the
