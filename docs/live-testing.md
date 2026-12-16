@@ -19,11 +19,15 @@ Write a private JSON fixture outside the checkout:
 ```
 
 Use actual account and chat IDs from the provisioning commands. Restrict fixture
-permissions to its owner and stop clients using these profiles before running:
+permissions to its owner and stop clients using these profiles before running
+the suite through the locked core development environment described in
+[contributing](../CONTRIBUTING.md); adjust `../medre` to the core checkout
+location:
 
 ```bash
 MEDRE_CHATMAIL_TEST_CONFIG=/private/chatmail-live.json \
-  uv run --no-sync pytest tests/test_live.py -m live -q
+  uv run --project ../medre --no-sync medre dev test --project ../medre \
+  --editable chatmail=. chatmail -- -m live tests/test_live.py -q
 ```
 
 The test sends nonce text in both directions. It observes native ingress through
@@ -138,7 +142,9 @@ to the owner and stop other clients using these profiles:
 
 ```bash
 MEDRE_CHATMAIL_RECIPIENT_CONFIG=/private/chatmail-recipient.json \
-  uv run --no-sync pytest tests/test_live_independent_recipient.py -m live -q
+  uv run --project ../medre --no-sync medre dev test --project ../medre \
+  --editable chatmail=. chatmail \
+  -- -m live tests/test_live_independent_recipient.py -q
 ```
 
 The verdict record is validated by
