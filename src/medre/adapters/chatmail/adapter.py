@@ -787,7 +787,7 @@ class ChatmailAdapter(AdapterContract):
             self.adapter_id,
             self.platform,
             self.role,
-            "0.3.1",
+            "0.3.2",
             self._capabilities,
             health=self._state,
         )
