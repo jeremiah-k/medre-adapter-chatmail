@@ -40,11 +40,13 @@ locked deployment project, prefix them with `uv run --locked`; the standalone
 `--qr-stdin` reads the payload from standard input. Profile creation and
 invitation acceptance never happen implicitly during runtime startup.
 
-The default accounts directory is
-`{state}/adapters/mail/chatmail/accounts`. Keep the same `--adapter` and any
-`--accounts-dir` override for provisioning and runtime. Stop MEDRE before
-profile commands; one process exclusively owns the profile. An unrelated
-Chatmail client does not honor MEDRE's lock and must not open it concurrently.
+The default accounts directory follows the adapter instance ID:
+`{state}/adapters/{adapter-id}/chatmail/accounts`. For the `--adapter mail`
+examples above, that is `{state}/adapters/mail/chatmail/accounts`. Keep the
+same `--adapter` and any `--accounts-dir` override for provisioning and
+runtime. Stop MEDRE before profile commands; one process exclusively owns the
+profile. An unrelated Chatmail client does not honor MEDRE's lock and must
+not open it concurrently.
 
 ### Configure accepted chats
 
@@ -68,7 +70,23 @@ selects its profile and account, including environment overrides.
 
 ## Verify
 
-After adding another adapter instance, run:
+A bridge needs two enabled adapter instances in one private file. A
+single-instance input is refused with "Two enabled adapter instances are
+required", and the `connections.yaml` fragment above holds one connection:
+add the second adapter's connection block to that file first, following its
+setup guide. Chatmail declares no native-setup form, so its block is
+hand-authored. When the second adapter declares an offline native-setup form,
+extend the draft into a new file instead; guided commands never overwrite and
+`config native` requires an interactive terminal:
+
+```bash
+medre config native --transport PROVIDER --adapter-id NEW_ID \
+  --config connections.yaml --output connections-2.yaml
+```
+
+Pass whichever file now holds both instances to `config bridge`, then
+check, plan, and run the saved draft. Use `connections-2.yaml` in place of
+`connections.yaml` below if you extended the draft:
 
 ```bash
 medre config bridge --config connections.yaml --output bridge.yaml
@@ -95,21 +113,26 @@ recipient received or read the message.
 
 ## Options
 
-| Key                         | Default                                   | What it changes                                        | When to touch it                                              |
-| --------------------------- | ----------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------- |
-| `account_id`                | `1`                                       | Which local account of the profile is used             | Multi-account profiles                                        |
-| `chats`                     | empty                                     | Accepted chat IDs routed by this instance              | Every bridged chat; discovered IDs only                       |
-| `accounts_dir`              | `{state}/adapters/mail/chatmail/accounts` | Profile storage location                               | Custom state layouts; keep provisioning and runtime identical |
-| `state_dir`                 | `{state}/adapters/mail/chatmail`          | Adapter-private directory holding the delivery journal | Custom state layouts                                          |
-| `rpc_server_path`           | adapter default                           | Path to the Chatmail RPC helper binary                 | Non-standard installs                                         |
-| `rpc_timeout_seconds`       | `30.0`                                    | Bound per RPC call                                     | Slow relays                                                   |
-| `poll_interval_seconds`     | `5.0`                                     | Interval between inbound polls                         | Latency versus relay load                                     |
-| `reconnect_delay_seconds`   | `5.0`                                     | Base delay between reconnect attempts                  | Reconnect pacing                                              |
-| `max_text_bytes`            | `16384`                                   | UTF-8 byte budget for rendered outbound text           | Destination text budgets                                      |
-| `max_pending`               | `100`                                     | Adapter-local outbound capacity                        | Bursty outbound traffic                                       |
-| `origin_label`              | empty                                     | Prefix identifying this origin on the other side       | Labeling in mixed bridges                                     |
-| `relay_prefix`              | unset (composed attribution)              | Custom rendering template for relayed text             | Custom presentation                                           |
-| `native_sender_attribution` | `true`                                    | Native sender display attribution on relayed messages  | Presentation changes                                          |
+| Key                         | Default                                           | What it changes                                        | When to touch it                                              |
+| --------------------------- | ------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------- |
+| `account_id`                | `1`                                               | Which local account of the profile is used             | Multi-account profiles                                        |
+| `chats`                     | empty                                             | Accepted chat IDs routed by this instance              | Every bridged chat; discovered IDs only                       |
+| `accounts_dir`              | `{state}/adapters/{adapter-id}/chatmail/accounts` | Profile storage location                               | Custom state layouts; keep provisioning and runtime identical |
+| `state_dir`                 | `{state}/adapters/{adapter-id}/chatmail`          | Adapter-private directory holding the delivery journal | Custom state layouts                                          |
+| `rpc_server_path`           | adapter default                                   | Path to the Chatmail RPC helper binary                 | Non-standard installs                                         |
+| `rpc_timeout_seconds`       | `30.0`                                            | Bound per RPC call                                     | Slow relays                                                   |
+| `poll_interval_seconds`     | `5.0`                                             | Interval between inbound polls                         | Latency versus relay load                                     |
+| `reconnect_delay_seconds`   | `5.0`                                             | Base delay between reconnect attempts                  | Reconnect pacing                                              |
+| `max_text_bytes`            | `16384`                                           | UTF-8 byte budget for rendered outbound text           | Destination text budgets                                      |
+| `max_pending`               | `100`                                             | Adapter-local outbound capacity                        | Bursty outbound traffic                                       |
+| `origin_label`              | empty                                             | Prefix identifying this origin on the other side       | Labeling in mixed bridges                                     |
+| `relay_prefix`              | unset (composed attribution)                      | Custom rendering template for relayed text             | Custom presentation                                           |
+| `native_sender_attribution` | `true`                                            | Native sender display attribution on relayed messages  | Presentation changes                                          |
+
+Path defaults substitute the configured adapter instance ID for
+`{adapter-id}`; under the `--adapter mail` examples above, the accounts
+directory is `{state}/adapters/mail/chatmail/accounts` and the adapter-private
+directory is `{state}/adapters/mail/chatmail`.
 
 ## Troubleshooting
 

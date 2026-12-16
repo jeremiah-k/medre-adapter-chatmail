@@ -115,8 +115,11 @@ uv run --locked medre routes plan --config connections.yaml
 
 Both commands run entirely offline against the typed configuration model.
 This fragment describes one connection, not a complete bridge: its route plan
-has no delivery legs until a second adapter and explicit routes are added.
-Use `medre config bridge` to construct those legs, then run both checks again.
+has no delivery legs until a second enabled adapter instance shares the file
+and explicit routes are added. Add that connection block per the provider's
+setup guide — or extend the draft with `medre config native` when that
+provider declares an offline native form — then use `medre config bridge` to
+construct those legs and run both checks again.
 Neither a valid config nor a nonempty route plan proves peer delivery.
 `medre smoke` exercises the SDK-free fake only; real configurations are
 rejected by fake smoke. An initial `deferred` result with `local_queue`
@@ -147,7 +150,8 @@ the bridge. Explicit `accounts_dir`, `state_dir` and `rpc_server_path` overrides
 are available for existing profiles and native server installations.
 
 Profiles default to MEDRE's instance state directory, under
-`adapters/mail/chatmail/accounts`. `MEDRE_HOME` and the usual XDG paths are
+`adapters/{adapter-id}/chatmail/accounts` — `adapters/mail/chatmail/accounts`
+for the `--adapter mail` examples. `MEDRE_HOME` and the usual XDG paths are
 honored. Use the same `--adapter` and `--accounts-dir` options for setup and
 runtime configuration. Once a runtime YAML exists, `--config bridge.yaml
 --adapter mail` selects its profile and account directly, including for the
