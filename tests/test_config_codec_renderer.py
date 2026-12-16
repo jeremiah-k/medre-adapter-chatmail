@@ -121,7 +121,7 @@ def test_identity_scope_quotes_and_encryption_evidence(config):
     assert event.source_transport_id == "profile:contact:12"
     assert event.source_native_ref.native_message_id == "profile:20"
     assert event.relations[0].target_native_ref.native_message_id == "profile:19"
-    assert native_namespace(event.metadata.native.data)["encrypted_and_signed"] is True
+    assert native_namespace(event.metadata.native.data)["encrypted_and_signed"] is False
     assert codec.decode(snapshot(), timestamp=NOW).event_id == event.event_id
     assert (
         ChatmailCodec(config, "other").decode(snapshot(), timestamp=NOW).event_id
@@ -148,11 +148,25 @@ def test_native_sender_address_and_timestamps_are_recorded(config):
     assert native["sender_address"] == "alice@example.org"
     assert native["timestamp_sent"] == 1729200000
     assert native["timestamp_received"] == 1729200002
-    assert native["public_facts"] == {"encrypted_and_signed": True}
+    # The pinned RPC 2.71 snapshot omits show_padlock; absence is not
+    # invented into observed per-message evidence.
+    assert native["public_facts"] == {"encrypted_and_signed": False}
+    sealed = ChatmailCodec(config, "profile").decode(
+        snapshot(showPadlock=True), timestamp=NOW
+    )
+    assert native_namespace(sealed.metadata.native.data)["public_facts"] == {
+        "encrypted_and_signed": True
+    }
     unsealed = ChatmailCodec(config, "profile").decode(
         snapshot(showPadlock=False), timestamp=NOW
     )
     assert native_namespace(unsealed.metadata.native.data)["public_facts"] == {
+        "encrypted_and_signed": False
+    }
+    malformed = ChatmailCodec(config, "profile").decode(
+        snapshot(showPadlock="1"), timestamp=NOW
+    )
+    assert native_namespace(malformed.metadata.native.data)["public_facts"] == {
         "encrypted_and_signed": False
     }
 
@@ -213,6 +227,20 @@ def test_chat_facts_degrade_without_invention():
     ) == {"chat_type": "Group", "chat_protected": True}
     assert chat_facts({"chatType": "Group", "name": None, "isEncrypted": "yes"}) == {
         "chat_type": "Group"
+    }
+    # The pinned RPC 2.71 shape omits is_encrypted; absence is omitted rather
+    # than inferred from protocol-level encryption.
+    assert chat_facts({"chatType": "Single", "name": "Alice"}) == {
+        "chat_type": "Single",
+        "chat_name": "Alice",
+    }
+    # A present malformed value or an unrecognized conversation kind invents
+    # nothing.
+    assert chat_facts({"chatType": "Group", "isEncrypted": "yes"}) == {
+        "chat_type": "Group"
+    }
+    assert chat_facts({"chatType": "OutBroadcast", "name": "Channel"}) == {
+        "chat_name": "Channel"
     }
     assert chat_facts({}) == {}
 

@@ -92,10 +92,33 @@ async def test_connect_validates_chat_facts_onto_ingress_events(config, context)
         native = ctx.admit_inbound.call_args.args[0].metadata.native.data["chatmail"]
         assert native["chat_type"] == "Group"
         assert native["chat_name"] == "Bridge Group"
-        assert native["chat_protected"] is True
+        assert "chat_protected" not in native
         assert native["sender_address"] == "alice@example.org"
         assert native["timestamp_sent"] == 1729200000
-        assert native["public_facts"] == {"encrypted_and_signed": True}
+        assert native["public_facts"] == {"encrypted_and_signed": False}
+    finally:
+        await adapter.stop()
+
+
+async def test_connect_trusts_explicit_legacy_chat_protection(config, context):
+    ctx, _ = context
+    session = NativeSession(config)
+    original = session.call
+
+    async def call(name, *args):
+        if name == "get_basic_chat_info":
+            info = await original(name, *args)
+            return {**info, "isEncrypted": False}
+        return await original(name, *args)
+
+    session.call = call
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.messages[20] = snapshot()
+        await adapter._scan()
+        native = ctx.admit_inbound.call_args.args[0].metadata.native.data["chatmail"]
+        assert native["chat_protected"] is False
     finally:
         await adapter.stop()
 

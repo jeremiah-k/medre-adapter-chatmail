@@ -25,14 +25,25 @@ namespace carries the contact's email address as `sender_address` when the
 snapshot supplies a usable one, the native send and receive times as
 `timestamp_sent` and `timestamp_received` in unix seconds, and the validated
 conversation facts (`chat_type`, `chat_name`, `chat_protected`) observed at
-connection setup from the RPC's `BasicChat` shape. Malformed, padded,
-whitespace-bearing, nonpositive or oversized values MUST be omitted rather than
-rewritten or guessed. Attribution projects `sender_address` as
+connection setup from the RPC's `BasicChat` shape. Core 2.70 removed the
+ability to send or receive unencrypted messages and core 2.71 removed the
+reporting APIs, so RPC 2.71 shapes carry neither `BasicChat.isEncrypted` nor
+`Message.showPadlock`. Explicit protection values are trusted verbatim;
+absent, malformed, or unrecognized conversation evidence is omitted rather
+than inferred from the native protocol contract. Malformed, padded,
+whitespace-bearing, nonpositive or oversized values MUST be omitted rather
+than rewritten or guessed. Attribution
+projects `sender_address` as
 `source_sender_handle` (the platform's actual identity) and degrades to the
 profile-scoped transport ID when no usable address exists. A bounded
 `public_facts` projection — currently `encrypted_and_signed` only — is the
 single opted-in source of chatmail facts for core's transport-neutral bridge
 context; arbitrary native data MUST NOT cross that boundary.
+`encrypted_and_signed` records explicit `showPadlock` evidence when the
+snapshot supplies it and remains `false` when the field is absent, including
+for RPC 2.71 shapes; it never promotes protocol-forced encryption or a legacy
+pending message with missing per-message evidence into an observed claim. That
+metadata is not proof of bridge confidentiality.
 
 First-use checkpoints baseline existing chat history before native I/O starts.
 On restart, messages beyond the durable cursor are admitted with recovered

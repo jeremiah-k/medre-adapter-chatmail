@@ -38,12 +38,26 @@ def native_seconds(value: object) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
+def chat_protected(info: Mapping[str, Any]) -> bool | None:
+    """Return the observed native conversation-protection flag.
+
+    Older RPC shapes supplied ``isEncrypted`` on ``BasicChat``. Core 2.70
+    removed the ability to send or receive unencrypted messages and core 2.71
+    dropped the reporting APIs, so RPC 2.71 shapes omit the field. Absence is
+    not observed evidence and yields ``None`` rather than an inferred value;
+    malformed values also yield ``None``.
+    """
+    protected = info.get("isEncrypted")
+    return protected if type(protected) is bool else None
+
+
 def chat_facts(info: Mapping[str, Any]) -> dict[str, Any]:
     """Validated native conversation facts observed at connection setup.
 
-    The pinned RPC ``BasicChat`` shape supplies ``name``, ``chatType`` and
-    ``isEncrypted`` (key-contact protection); anything else, including a
-    missing or malformed value, is omitted rather than invented.
+    The RPC ``BasicChat`` shape supplies ``name`` and ``chatType``; older
+    shapes also supplied ``isEncrypted``, which core 2.71 removed with the
+    unencrypted-messaging APIs. Only observed, validated values are recorded;
+    absent or malformed protection evidence is omitted rather than inferred.
     """
     facts: dict[str, Any] = {}
     if info.get("chatType") in {"Group", "Single"}:
@@ -57,8 +71,8 @@ def chat_facts(info: Mapping[str, Any]) -> dict[str, Any]:
         and len(name.encode("utf-8")) <= 1024
     ):
         facts["chat_name"] = name
-    protected = info.get("isEncrypted")
-    if type(protected) is bool:
+    protected = chat_protected(info)
+    if protected is not None:
         facts["chat_protected"] = protected
     return facts
 
@@ -135,6 +149,10 @@ class ChatmailCodec:
         claimed_sender = (
             {"sender_override": presentation} if sender_name(presentation) else {}
         )
+        # Core 2.71 removed ``Message.show_padlock`` from the JSON-RPC shape
+        # after forcing encryption on every message. Absence is no per-message
+        # evidence, so it stays false rather than inferring protection for a
+        # legacy pending message or claiming an unobserved native fact.
         encrypted_and_signed = snapshot.get("showPadlock") is True
         native: dict[str, Any] = {
             "schema_version": 1,
