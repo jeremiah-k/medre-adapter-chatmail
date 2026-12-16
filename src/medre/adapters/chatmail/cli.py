@@ -42,9 +42,9 @@ def selected_config(options: argparse.Namespace) -> ChatmailConfig:
     else:
         loaded = parse_runtime_config(
             {
-                "adapters": {
-                    "chatmail": {options.adapter: {"rpc_timeout_seconds": 120.0}}
-                },
+                # An empty settings table resolves every field, including
+                # rpc_timeout_seconds, to the documented ChatmailConfig default.
+                "adapters": {"chatmail": {options.adapter: {}}},
                 "routes": {},
             },
             paths,
