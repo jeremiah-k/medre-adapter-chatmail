@@ -40,7 +40,6 @@ def snapshot(message_id=20, **updates):
         "isInfo": False,
         "isEdited": False,
         "text": "Hello <Chatmail> & 世界",
-        "showPadlock": True,
         "timestamp": 1729200000,
         "sortTimestamp": 1729200001,
         "receivedTimestamp": 1729200002,
@@ -156,7 +155,6 @@ class NativeSession:
             return {
                 "id": args[1],
                 "name": "Bridge Group",
-                "isEncrypted": True,
                 "isContactRequest": False,
                 "isDeviceChat": False,
                 "isSelfTalk": False,

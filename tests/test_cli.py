@@ -32,7 +32,6 @@ async def test_accounts_and_chats_expose_identifiers_without_credentials(config)
                 "name": "Bridge",
                 "isDeviceChat": False,
                 "isContactRequest": False,
-                "isEncrypted": True,
                 "isSelfTalk": False,
                 "chatType": "Group",
             }
@@ -52,10 +51,44 @@ async def test_accounts_and_chats_expose_identifiers_without_credentials(config)
             "kind": "Group",
             "name": "Bridge",
             "accepted": True,
-            "encrypted": True,
         }
     ]
     assert not session.started
+
+
+async def test_chat_protection_evidence_degrades_without_invention(config):
+    session = NativeSession(config)
+    original = session.call
+    shapes = {
+        10: {"chatType": "Group", "isEncrypted": False},
+        11: {"chatType": "Group", "isEncrypted": "yes"},
+        12: {"chatType": "OutBroadcast"},
+        13: {"chatType": "Group"},
+    }
+
+    async def call(name, *args):
+        if name == "get_chatlist_entries":
+            return [10, 11, 12, 13]
+        if name == "get_basic_chat_info":
+            return {
+                "id": args[1],
+                "name": "Bridge",
+                "isDeviceChat": False,
+                "isContactRequest": False,
+                "isSelfTalk": False,
+                **shapes[args[1]],
+            }
+        return await original(name, *args)
+
+    session.call = call
+    chats = await execute(
+        parser().parse_args(["chats"]), config, session_factory=lambda _: session
+    )
+    assert [entry["chat_id"] for entry in chats] == [10, 11, 13, 12]
+    assert chats[0]["encrypted"] is False
+    assert "encrypted" not in chats[1]
+    assert "encrypted" not in chats[2]
+    assert "encrypted" not in chats[3]
 
 
 async def test_init_is_idempotent_and_does_not_prompt_for_configured_accounts(

@@ -15,6 +15,7 @@ from typing import Any
 
 from medre.config.paths import resolve
 
+from .codec import chat_protected
 from .config import ChatmailConfig, prepare_config
 from .session import ChatmailSession, SessionError
 
@@ -190,15 +191,21 @@ async def execute(
             kind = info.get("chatType", "Unknown")
             if options.groups and kind != "Group":
                 continue
-            chats.append(
-                {
-                    "chat_id": conversation,
-                    "kind": kind,
-                    "name": info.get("name", ""),
-                    "accepted": not info.get("isContactRequest", True),
-                    "encrypted": info.get("isEncrypted", False),
-                }
-            )
+            entry: dict[str, Any] = {
+                "chat_id": conversation,
+                "kind": kind,
+                "name": info.get("name", ""),
+                "accepted": not info.get("isContactRequest", True),
+            }
+            # Protection evidence degrades through the shared chat_protected
+            # helper: explicit booleans are trusted, the pinned RPC 2.71 shape
+            # without isEncrypted reports the always-encrypted protocol
+            # contract, and anything unobservable is omitted rather than
+            # invented.
+            protected = chat_protected(info)
+            if protected is not None:
+                entry["encrypted"] = protected
+            chats.append(entry)
         chats.sort(key=lambda item: item["kind"] != "Group")
         return chats
     finally:
