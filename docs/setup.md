@@ -68,6 +68,11 @@ IDs in another account or profile are not interchangeable. With a YAML file,
 `medre adapter chatmail chats --config connections.yaml --adapter mail --json`
 selects its profile and account, including environment overrides.
 
+Complete bridge files pairing Chatmail with the mesh, off-grid, and privacy
+transports live in [bridge configuration examples](../examples/README.md);
+copy one into a private file and replace its placeholder chat IDs with
+values discovered from your profile.
+
 ## Verify
 
 A bridge needs two enabled adapter instances in one private file. A
