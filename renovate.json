@@ -16,9 +16,10 @@
   "automerge": false,
   "packageRules": [
     {
-      "description": "Qualify the RPC client and native server as one version pair",
+      "description": "Qualify the RPC client and native server as one version pair; wait for the server wheel to catch up after the client release (the server can trail by up to ~21 hours)",
       "matchPackageNames": ["deltachat-rpc-client", "deltachat-rpc-server"],
-      "groupName": "Chatmail RPC client and server"
+      "groupName": "Chatmail RPC client and server",
+      "minimumReleaseAge": "2 days"
     },
     {
       "description": "requires-python is a deliberate support floor, not a pinnable version: pinning it to one CPython release breaks install on every other supported Python",
