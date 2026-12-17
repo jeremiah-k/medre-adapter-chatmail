@@ -1,0 +1,28 @@
+runtime:
+  name: matrix-chatmail
+
+storage:
+  backend: sqlite
+
+adapters:
+  matrix:
+    matrix_bridge:
+      homeserver: "https://matrix.example.org"
+      user_id: "@medre:example.org"
+      room_allowlist: ["!room:example.org"]
+      encryption_mode: plaintext
+  chatmail:
+    chatmail_bridge:
+      account_id: 1
+      chats: [12]
+      origin_label: Chatmail
+
+routes:
+  matrix_chatmail:
+    source_adapters: [matrix_bridge]
+    dest_adapters: [chatmail_bridge]
+    source_channel: "!room:example.org"
+    dest_channel: "12"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

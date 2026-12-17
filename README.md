@@ -130,6 +130,11 @@ server accepted the message but recipient delivery and reading are unconfirmed,
 or a native MDN (read receipt) confirms reading. For options, overrides, and
 troubleshooting, see the [Chatmail setup guide](docs/setup.md).
 
+Complete bridge files pairing Chatmail with the mesh, off-grid, and privacy
+transports live in [bridge configuration examples](examples/README.md); copy
+one into a private file and replace its placeholder hosts, channels, and
+chat IDs.
+
 ## Verify
 
 Confirm the installed adapter and the saved configuration resolve:
