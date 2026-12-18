@@ -67,31 +67,19 @@ independent peer-side quote after reconnect and restart. It uses the pinned
 need native setup to settle in both directions before the history baseline;
 confirm independent native messages in both profiles before running the gate.
 
-The [RPC 2.66.0 qualification](evidence/native-replies-rpc-2.66.0-2026-10-29.json)
-records a passing repetition on fresh native profiles with the 2.66.0 client and
-server. The independent peer observes the renderer-derived quote and exact
-sender/origin presentation after reconnect and restart. Native SDK contracts
-also qualify profile exclusion and stopped-state capture/reopen using fresh
-2.66.0 state. This is same-version restore evidence, not an upgrade path.
-The earlier records describe their own revision pairs and SDKs and are not
-qualification for a different SDK.
+| Record                                                                                                                                                | Revision | What it records                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The [RPC 2.66.0 qualification](evidence/native-replies-rpc-2.66.0-2026-10-29.json)                                                                    |          | records a passing repetition on fresh native profiles with the 2.66.0 client and server. The independent peer observes the renderer-derived quote and exact sender/origin presentation after reconnect and restart. Native SDK contracts also qualify profile exclusion and stopped-state capture/reopen using fresh 2.66.0 state. This is same-version restore evidence, not an upgrade path. The earlier records describe their own revision pairs and SDKs and are not qualification for a different SDK. |
+| The [RPC 2.69.0 campaign](evidence/native-replies-rpc-2.69.0-2026-11-15.json)                                                                         |          | records a passing GreenMail run and an independent quote receipt. Its [companion source audit](evidence/native-replies-rpc-2.69.0-2026-11-15-source-audit.json) reconciles the source digests against the retained original campaign report and pre-publication export: all five match the named provider Git revision. The retained independent peer snapshot also matches every public receipt field.                                                                                                      |
+| Three digest strings were copied incorrectly into the earlier public [transcription](evidence/native-replies-rpc-2.69.0-2026-11-15-transcribed.json). |          | That copy remains byte-preserved for the audit; the campaign record restores its source digests from the original retained artifacts.                                                                                                                                                                                                                                                                                                                                                                        |
 
-The [RPC 2.69.0 campaign](evidence/native-replies-rpc-2.69.0-2026-11-15.json)
-records a passing GreenMail run and an independent quote receipt. Its
-[companion source audit](evidence/native-replies-rpc-2.69.0-2026-11-15-source-audit.json)
-reconciles the source digests against the retained original campaign report
-and pre-publication export: all five match the named provider Git revision.
-The retained independent peer snapshot also matches every public receipt field.
+Near-matching digest strings alone do not prove which bytes ran. The
+reconciliation recovers the reported campaign provenance without repeating the
+campaign or making a fresh measurement of historical runtime bytes. It does not
+authenticate the retained observations.
 
-Three digest strings were copied incorrectly into the earlier public
-[transcription](evidence/native-replies-rpc-2.69.0-2026-11-15-transcribed.json).
-That copy remains byte-preserved for the audit; the campaign record restores
-its source digests from the original retained artifacts. Near-matching digest
-strings alone do not prove which bytes ran. The reconciliation recovers the
-reported campaign provenance without repeating the campaign or making a fresh
-measurement of historical runtime bytes. It does not authenticate the retained
-observations. This local-relay evidence does not qualify the official Chatmail
-deployment, sustained load, or a full routed core-storage path.
+This local-relay evidence does not qualify the official Chatmail deployment,
+sustained load, or a full routed core-storage path.
 
 ## Independent recipient qualification
 
@@ -152,11 +140,15 @@ The verdict record is validated by
 by the default tier in `tests/test_independent_recipient_gate.py`. The
 validator checks completeness and consistency of a content-free record; it
 neither performs the campaign nor verifies the truth of linked observations.
+
 Record the relay kind and keep credentials, addresses and message bodies out
-of the record. The relay constraint is the same as above: the official relay
-image runs systemd as PID 1 with a writable cgroup volume and was observed
-to exit immediately (status 255, no console output) when started without
-container privileges on a cgroup-v2 host, so the containerized relay tier is
-not built and this tier targets a preconfigured relay. The
-[independent-recipient tier record](evidence/independent-recipient-tier-2026-11-23.json)
+of the record.
+
+The relay constraint is the same as above: the official relay image runs
+systemd as PID 1 with a writable cgroup volume and was observed to exit
+immediately (status 255, no console output) when started without container
+privileges on a cgroup-v2 host, so the containerized relay tier is not built
+and this tier targets a preconfigured relay.
+
+The [independent-recipient tier record](evidence/independent-recipient-tier-2026-11-23.json)
 states the tier actually demonstrated at its own revisions.
