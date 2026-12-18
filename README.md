@@ -120,15 +120,22 @@ and explicit routes are added. Add that connection block per the provider's
 setup guide — or extend the draft with `medre config native` when that
 provider declares an offline native form — then use `medre config bridge` to
 construct those legs and run both checks again.
+
 Neither a valid config nor a nonempty route plan proves peer delivery.
 `medre smoke` exercises the SDK-free fake only; real configurations are
-rejected by fake smoke. An initial `deferred` result with `local_queue`
-confirmation records retention in the private pending-delivery journal only;
-SMTP handoff is pending. Later correlated `remote_service` feedback confirms
-SMTP-server acceptance, with notes differentiated by native state: the outgoing
-server accepted the message but recipient delivery and reading are unconfirmed,
-or a native MDN (read receipt) confirms reading. For options, overrides, and
-troubleshooting, see the [Chatmail setup guide](docs/setup.md).
+rejected by fake smoke.
+
+- An initial `deferred` result with `local_queue` confirmation records
+  retention in the private pending-delivery journal only; SMTP handoff is
+  pending.
+- Later correlated `remote_service` feedback confirms SMTP-server acceptance,
+  with notes differentiated by native state:
+  - the outgoing server accepted the message but recipient delivery and
+    reading are unconfirmed,
+  - or a native MDN (read receipt) confirms reading.
+
+For options, overrides, and troubleshooting, see the
+[Chatmail setup guide](docs/setup.md).
 
 Complete bridge files pairing Chatmail with the mesh, off-grid, and privacy
 transports live in [bridge configuration examples](examples/README.md); copy
