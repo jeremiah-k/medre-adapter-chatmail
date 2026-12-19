@@ -8,6 +8,7 @@ import pytest
 from conftest import NOW, rendered, snapshot
 from medre.config.loader import parse_runtime_config
 from medre.config.paths import resolve
+from medre.core.rendering.relations import compose_relation_text
 from medre.core.rendering.renderer import RenderingContext
 
 from medre.adapters.chatmail.codec import ChatmailCodec
@@ -133,6 +134,112 @@ def test_identity_scope_quotes_and_encryption_evidence(config):
     ).relations
     assert not native_namespace({"chatmail": {"schema_version": 2}})
     assert versioned({"chatmail": {"schema_version": 2}})
+
+
+def test_quote_excerpt_and_sender_attribution_are_retained(config):
+    codec = ChatmailCodec(config, "profile")
+    event = codec.decode(
+        snapshot(
+            quote={
+                "kind": "WithMessage",
+                "messageId": 19,
+                "chatId": 10,
+                "text": "  quoted   text\nline\ttwo  ",
+                "authorDisplayName": "Bob",
+                "authorDisplayColor": "#9a4e00",
+                "overrideSenderName": None,
+                "image": None,
+                "isForwarded": False,
+                "viewType": "Text",
+            }
+        ),
+        timestamp=NOW,
+    )
+    relation = event.relations[0]
+    assert relation.relation_type == "reply"
+    assert relation.target_native_ref.native_message_id == "profile:19"
+    # Whitespace flattening keeps the excerpt single-line without rewriting
+    # the quoted words themselves.
+    assert relation.fallback_text == "quoted text line two"
+    assert relation.metadata == {"displayname": "Bob"}
+    # An override name is the quoted sender's effective display attribution.
+    overridden = codec.decode(
+        snapshot(
+            quote={
+                "kind": "WithMessage",
+                "messageId": 19,
+                "chatId": 10,
+                "text": "quoted text",
+                "authorDisplayName": "Bob",
+                "overrideSenderName": "Newsroom",
+            }
+        ),
+        timestamp=NOW,
+    )
+    assert overridden.relations[0].metadata == {"displayname": "Newsroom"}
+    # A malformed override falls back to the author attribution.
+    malformed_override = codec.decode(
+        snapshot(
+            quote={
+                "kind": "WithMessage",
+                "messageId": 19,
+                "chatId": 10,
+                "text": "quoted text",
+                "authorDisplayName": "Bob",
+                "overrideSenderName": "bad\nname",
+            }
+        ),
+        timestamp=NOW,
+    )
+    assert malformed_override.relations[0].metadata == {"displayname": "Bob"}
+    # Non-native destinations render the excerpt instead of an opaque marker.
+    assert (
+        compose_relation_text(event, "body")
+        == "[replying to: quoted text line two by Bob] body"
+    )
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        {"kind": "WithMessage", "messageId": 19, "chatId": 10},
+        {"kind": "WithMessage", "messageId": 19, "chatId": 10, "text": ""},
+        {"kind": "WithMessage", "messageId": 19, "chatId": 10, "text": "   "},
+        {"kind": "WithMessage", "messageId": 19, "chatId": 10, "text": "ok \x00 text"},
+        {"kind": "WithMessage", "messageId": 19, "chatId": 10, "text": "x" * 257},
+        {"kind": "WithMessage", "messageId": 19, "chatId": 10, "text": True},
+        {"kind": "JustText", "text": "quoted text"},
+    ],
+)
+def test_absent_oversized_or_unprintable_quotes_degrade_to_marker(config, quote):
+    """Nothing observed about the quoted message is invented from its absence."""
+    event = ChatmailCodec(config, "profile").decode(
+        snapshot(quote=quote), timestamp=NOW
+    )
+    relation = event.relations[0] if event.relations else None
+    assert relation is None or (
+        relation.fallback_text is None
+        and relation.metadata == {}
+        and relation.target_native_ref.native_message_id == "profile:19"
+    )
+
+
+def test_unusable_quote_attribution_degrades_while_excerpt_is_retained(config):
+    event = ChatmailCodec(config, "profile").decode(
+        snapshot(
+            quote={
+                "kind": "WithMessage",
+                "messageId": 19,
+                "chatId": 10,
+                "text": "kept excerpt",
+                "authorDisplayName": "",
+                "overrideSenderName": "\x00",
+            }
+        ),
+        timestamp=NOW,
+    )
+    assert event.relations[0].fallback_text == "kept excerpt"
+    assert event.relations[0].metadata == {}
 
 
 def test_native_timestamp_is_preserved(config):

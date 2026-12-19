@@ -38,6 +38,44 @@ def native_seconds(value: object) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
+MAX_QUOTED_EXCERPT_BYTES = 256
+
+
+def quote_excerpt(value: object) -> str | None:
+    """Retain a bounded, printable excerpt of a quoted message's text.
+
+    The excerpt is a single line: whitespace runs collapse to single spaces
+    and the result must stay printable and within the byte bound. Absent,
+    empty, whitespace-only, control-bearing or oversized quote text yields
+    ``None`` — a truncated or rewritten excerpt is never invented.
+    """
+    if not isinstance(value, str):
+        return None
+    excerpt = " ".join(value.split())
+    if (
+        not excerpt
+        or not excerpt.isprintable()
+        or len(excerpt.encode("utf-8")) > MAX_QUOTED_EXCERPT_BYTES
+    ):
+        return None
+    return excerpt
+
+
+def quote_displayname(quote: Mapping[str, Any]) -> str | None:
+    """Effective display name of the quoted message's sender, when supplied.
+
+    The pinned RPC 2.71 ``MessageQuote`` WithMessage shape supplies
+    ``overrideSenderName`` (optional) and ``authorDisplayName``; an override
+    is the effective presentation name and supersedes the author. Values
+    that fail the bounded single-line display claim are omitted rather than
+    guessed.
+    """
+    for key in ("overrideSenderName", "authorDisplayName"):
+        if sender_name(quote.get(key)):
+            return quote[key]
+    return None
+
+
 def chat_protected(info: Mapping[str, Any]) -> bool | None:
     """Return the observed native conversation-protection flag.
 
@@ -129,6 +167,7 @@ class ChatmailCodec:
         if isinstance(quote, Mapping) and quote.get("kind") == "WithMessage":
             quoted_id, quoted_chat = quote.get("messageId"), quote.get("chatId")
             if type(quoted_id) is int and quoted_id > 9 and quoted_chat == conversation:
+                attribution = quote_displayname(quote)
                 relations = (
                     EventRelation(
                         relation_type="reply",
@@ -139,7 +178,8 @@ class ChatmailCodec:
                             native_id(self.profile, quoted_id),
                         ),
                         key=None,
-                        fallback_text=None,
+                        fallback_text=quote_excerpt(quote.get("text")),
+                        metadata={"displayname": attribution} if attribution else {},
                     ),
                 )
         label = sender.get("displayName")
