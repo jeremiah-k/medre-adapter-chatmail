@@ -1,6 +1,6 @@
 # medre-adapter-chatmail
 
-The Chatmail adapter for MEDRE.
+The Chatmail adapter for [MEDRE](https://github.com/jeremiah-k/medre).
 
 Use the [Chatmail setup guide](docs/setup.md) for the setup and verification sequence.
 
