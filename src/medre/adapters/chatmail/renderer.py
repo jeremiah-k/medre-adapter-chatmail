@@ -26,6 +26,17 @@ from medre.core.rendering.renderer import RenderingContext, RenderingResult
 from .config import ChatmailConfig, plain_text, sender_name
 
 
+class ChatmailAttachmentUnavailableError(RuntimeError):
+    """Fail-close signal: an unavailable attachment cannot be delivered.
+
+    Raised when a ``message.file`` event carries no validated descriptor or
+    one without retained content.  The message carries the stable reason
+    code ``attachment_unavailable:<reason>`` (a core descriptor
+    unavailable-reason code) so delivery evidence explains
+    capability-versus-availability.  A text substitute is never sent.
+    """
+
+
 class ChatmailRenderer:
     name = "chatmail"
 
@@ -75,11 +86,17 @@ class ChatmailRenderer:
         descriptor = None
         if event.event_kind == "message.file":
             descriptor = attachment_descriptor_from_event_payload(event.payload)
-            if descriptor is None or not descriptor.retained:
-                # Content that was never retained cannot be fabricated at the
-                # destination; the delivery record keeps the descriptor reason.
-                raise ValueError(
-                    "Chatmail cannot deliver an attachment without retained content"
+            if descriptor is None:
+                # No descriptor payload at all (event never retained) fails
+                # closed like an explicitly unavailable descriptor.
+                raise ChatmailAttachmentUnavailableError(
+                    "attachment_unavailable:not_retained"
+                )
+            if not descriptor.retained:
+                # Unavailable content cannot be fabricated at the destination;
+                # the stable reason code names why the content is missing.
+                raise ChatmailAttachmentUnavailableError(
+                    f"attachment_unavailable:{descriptor.unavailable_reason}"
                 )
         fallback = ctx.delivery_strategy == "fallback_text"
         replies = [rel for rel in event.relations if rel.relation_type == "reply"]

@@ -5,6 +5,7 @@ import os
 import threading
 from datetime import datetime, timezone
 
+import msgspec
 import pytest
 from attachment_seam import FILE_REF, PHOTO_BYTES, StubContent, make_seam
 from conftest import ManualIngressAdapter, NativeSession, attempt, rendered
@@ -18,7 +19,10 @@ from medre.core.events.canonical import CanonicalEvent, EventMetadata
 from medre.core.rendering.renderer import RenderingContext
 
 from medre.adapters.chatmail.adapter import validate_payload
-from medre.adapters.chatmail.renderer import ChatmailRenderer
+from medre.adapters.chatmail.renderer import (
+    ChatmailAttachmentUnavailableError,
+    ChatmailRenderer,
+)
 
 
 def _read_staged(path):
@@ -112,7 +116,10 @@ async def test_render_file_event_carries_retained_descriptor(config):
 
 async def test_render_file_event_refuses_unavailable_content(config):
     renderer = ChatmailRenderer({"mail": config})
-    with pytest.raises(ValueError):
+    with pytest.raises(
+        ChatmailAttachmentUnavailableError,
+        match="attachment_unavailable:content_missing",
+    ):
         await renderer.render(
             file_event(
                 **{
@@ -124,6 +131,24 @@ async def test_render_file_event_refuses_unavailable_content(config):
             ),
             rendering_context(),
         )
+
+
+async def test_render_file_event_without_descriptor_fails_closed(config):
+    renderer = ChatmailRenderer({"mail": config})
+    source = file_event()
+    event = msgspec.structs.replace(
+        source,
+        payload={
+            key: value
+            for key, value in source.payload.items()
+            if key != ATTACHMENT_PAYLOAD_KEY
+        },
+    )
+    with pytest.raises(
+        ChatmailAttachmentUnavailableError,
+        match="attachment_unavailable:not_retained",
+    ):
+        await renderer.render(event, rendering_context())
 
 
 async def test_render_empty_caption_keeps_attachment(config):
