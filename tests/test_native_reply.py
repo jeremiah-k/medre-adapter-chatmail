@@ -76,7 +76,7 @@ async def test_renderer_retains_scoped_native_reference_and_readable_fallback(co
         in result.payload["reply_fallback_text"]
     )
     assert result.payload["text"] == snapshot()["text"]
-    assert validate_payload(result, config)[-2:] == (
+    assert validate_payload(result, config)[3:5] == (
         "profile-uuid:19",
         result.payload["reply_fallback_text"],
     )
@@ -520,7 +520,7 @@ async def test_blank_bound_reply_degrades_and_validates(config, native_id):
     )
     assert "reply_native_ref" not in result.payload
     assert "[replying to: earlier sender's message]" in result.payload["text"]
-    assert validate_payload(result, config)[-2:] == (None, None)
+    assert validate_payload(result, config)[3:5] == (None, None)
     if config.relay_prefix:
         assert result.metadata["relay_prefix_template"] == config.relay_prefix
     else:

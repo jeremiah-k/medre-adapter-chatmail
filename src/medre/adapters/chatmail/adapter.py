@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -28,7 +31,6 @@ from medre.core.events.attachments import (
     ATTACHMENT_PAYLOAD_KEY,
     AttachmentDescriptor,
     AttachmentDescriptorError,
-    attachment_descriptor_from_event_payload,
     declared_descriptor_from_event_payload,
 )
 from medre.core.ingress import (
@@ -83,7 +85,7 @@ _MISSING_BLOB = object()
 
 def validate_payload(
     result: RenderingResult, config: ChatmailConfig
-) -> tuple[int, str, str | None, str | None, str | None]:
+) -> tuple[int, str, str | None, str | None, str | None, AttachmentDescriptor | None]:
     """Validate the complete rendered claim before durable attempt admission."""
     payload = result.payload
     if result.target_adapter != config.adapter_id or not isinstance(payload, Mapping):
@@ -92,6 +94,20 @@ def validate_payload(
         conversation = config.destination(result.target_channel)
     except ValueError:
         raise AdapterPermanentError("Unconfigured Chatmail destination") from None
+    descriptor = None
+    if ATTACHMENT_PAYLOAD_KEY in payload:
+        try:
+            descriptor = AttachmentDescriptor.from_payload(
+                payload[ATTACHMENT_PAYLOAD_KEY]
+            )
+        except AttachmentDescriptorError:
+            raise AdapterPermanentError(
+                "Invalid rendered Chatmail attachment descriptor"
+            ) from None
+        if not descriptor.retained:
+            raise AdapterPermanentError(
+                "Chatmail attachment delivery requires retained content"
+            )
     text = payload.get("text")
     if (
         type(payload.get("chat_id")) is not int
@@ -104,9 +120,10 @@ def validate_payload(
             "override_sender_name",
             "reply_native_ref",
             "reply_fallback_text",
+            ATTACHMENT_PAYLOAD_KEY,
         }
         or not plain_text(text)
-        or not text.strip()
+        or (descriptor is None and not text.strip())
         or len(text.encode("utf-8")) > config.max_text_bytes
     ):
         raise AdapterPermanentError("Invalid rendered Chatmail addressing or text")
@@ -133,7 +150,45 @@ def validate_payload(
         override if isinstance(override, str) else None,
         reply_ref if isinstance(reply_ref, str) else None,
         reply_fallback if isinstance(reply_fallback, str) else None,
+        descriptor,
     )
+
+
+#: Canonical attachment kinds mapped to the native send draft's view types.
+_SEND_VIEWTYPES = {
+    "image": "Image",
+    "audio": "Audio",
+    "video": "Video",
+    "file": "File",
+}
+
+
+def _stage_file(state_dir: str, data: bytes) -> str:
+    """Write one attachment attempt's bytes to a private scratch file."""
+    handle, path = tempfile.mkstemp(prefix="chatmail-send-", dir=state_dir)
+    try:
+        with os.fdopen(handle, "wb") as file:
+            file.write(data)
+    except BaseException:
+        _discard_file(path)
+        raise
+    return path
+
+
+def _discard_file(path: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
+def _sweep_staged_files(state_dir: str) -> None:
+    """Remove scratch files orphaned between staging and the native send."""
+    try:
+        entries = list(os.scandir(state_dir))
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name.startswith("chatmail-send-"):
+            _discard_file(entry.path)
 
 
 def _open_journal(state_dir: str, scope: str) -> Journal:
@@ -213,6 +268,7 @@ class ChatmailAdapter(AdapterContract):
             self.journal = await asyncio.to_thread(
                 _open_journal, self.config.state_dir, self._profile
             )
+            await asyncio.to_thread(_sweep_staged_files, self.config.state_dir)
             self._health_active = True
             # Keep failure reporting available, but wait for native connectivity
             # before publishing an account-readiness observation.
@@ -500,9 +556,14 @@ class ChatmailAdapter(AdapterContract):
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         """Admit one validated attempt, reply target included, to the journal."""
-        conversation, text, override, reply_ref, reply_fallback = validate_payload(
-            result, self.config
-        )
+        (
+            conversation,
+            text,
+            override,
+            reply_ref,
+            reply_fallback,
+            descriptor,
+        ) = validate_payload(result, self.config)
         provenance = result.attempt_provenance
         if self.ctx is None:
             raise AdapterSendError("Chatmail adapter is not accepting deliveries")
@@ -525,6 +586,9 @@ class ChatmailAdapter(AdapterContract):
             or self._task.done()
         ):
             raise AdapterSendError("Chatmail adapter is not accepting deliveries")
+        attachment = None
+        if descriptor is not None:
+            attachment = await self._stage_attachment(result, descriptor)
         try:
             await asyncio.to_thread(
                 self.journal.enqueue,
@@ -535,6 +599,7 @@ class ChatmailAdapter(AdapterContract):
                 override,
                 reply_ref,
                 reply_fallback,
+                attachment,
             )
         except PendingLimitError:
             raise AdapterSendError(
@@ -549,6 +614,55 @@ class ChatmailAdapter(AdapterContract):
             native_channel_id=result.target_channel,
             note="Retained in the private Chatmail queue; SMTP handoff is pending",
         )
+
+    async def _stage_attachment(
+        self, result: RenderingResult, descriptor: AttachmentDescriptor
+    ) -> tuple[str | None, str | None, str | None, bytes]:
+        """Load retained bytes under the runtime seam for durable staging.
+
+        The runtime-wide transfer permit bounds concurrency and the policy
+        deadline bounds the load; content that storage cannot return
+        verifiably fails permanently instead of degrading the message.
+        """
+        ctx = self.ctx
+        seam = ctx.attachments if ctx is not None else None
+        if seam is None:
+            raise AdapterPermanentError(
+                "Chatmail attachment delivery requires the runtime attachment seam"
+            )
+        if not seam.policy.enabled:
+            raise AdapterPermanentError("Chatmail attachment policy is disabled")
+        cap = seam.policy.max_attachment_bytes
+        if type(descriptor.size_bytes) is int and descriptor.size_bytes > cap:
+            raise AdapterPermanentError(
+                "Chatmail attachment exceeds the configured attachment budget"
+            )
+        try:
+            async with seam.permits.acquire():
+                stored = await asyncio.wait_for(
+                    seam.content.load_for_event(
+                        result.event_id, descriptor.content_ref
+                    ),
+                    seam.policy.transfer_timeout_seconds,
+                )
+        except AttachmentTransferPermitTimeoutError:
+            raise AdapterSendError(
+                "Chatmail attachment transfer permit is unavailable",
+                retry_after_seconds=self.config.poll_interval_seconds,
+            ) from None
+        except TimeoutError:
+            raise AdapterSendError(
+                "Chatmail attachment transfer exceeded the deadline"
+            ) from None
+        except AttachmentContentUnavailableError:
+            raise AdapterPermanentError(
+                "Chatmail attachment content is unavailable"
+            ) from None
+        if stored.size_bytes > cap:
+            raise AdapterPermanentError(
+                "Chatmail attachment exceeds the configured attachment budget"
+            )
+        return (descriptor.kind, descriptor.filename, descriptor.mime_type, stored.data)
 
     def _reply_id(self, reference: str) -> int | None:
         """Parse a profile-scoped local message ID without accepting aliases."""
@@ -627,6 +741,14 @@ class ChatmailAdapter(AdapterContract):
                             quote_id = candidate
                         else:
                             body = row["fallback_body"]
+                    staged = None
+                    if row["file_data"] is not None:
+                        # Stage before the uncertain-submission marker: a
+                        # staging failure has not reached the native send,
+                        # so the attempt stays cleanly retryable.
+                        staged = await asyncio.to_thread(
+                            _stage_file, self.config.state_dir, row["file_data"]
+                        )
                     await asyncio.to_thread(
                         journal.update, row["identity"], "submitting"
                     )
@@ -637,6 +759,13 @@ class ChatmailAdapter(AdapterContract):
                         message["quotedMessageId"] = quote_id
                     if row["sender_override"] is not None:
                         message["overrideSenderName"] = row["sender_override"]
+                    if staged is not None:
+                        viewtype = _SEND_VIEWTYPES.get(row["file_kind"])
+                        if viewtype is not None:
+                            message["viewtype"] = viewtype
+                        if row["file_name"]:
+                            message["filename"] = row["file_name"]
+                        message["file"] = staged
                     try:
                         message_id = await session.call(
                             "send_msg",
@@ -647,6 +776,11 @@ class ChatmailAdapter(AdapterContract):
                     except RpcCallError:
                         session.wake.set()
                         continue
+                    finally:
+                        if staged is not None:
+                            # The native send copies the file into its own
+                            # blob store before the RPC returns.
+                            await asyncio.to_thread(_discard_file, staged)
                     if type(message_id) is not int or message_id <= 9:
                         raise SessionError(
                             "Chatmail returned an invalid queued message ID"

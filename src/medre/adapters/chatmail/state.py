@@ -107,6 +107,19 @@ class Journal:
                     self.connection.execute(
                         "ALTER TABLE pending ADD COLUMN fallback_body TEXT"
                     )
+                # Attachment attempts stage their bytes durably in the row so
+                # a queued attempt survives restarts without a filesystem
+                # contract; per-row bytes stay bounded by the runtime's
+                # per-attachment budget enforced at delivery admission.
+                for name in ("file_kind", "file_name", "file_mime"):
+                    if name not in columns:
+                        self.connection.execute(
+                            f"ALTER TABLE pending ADD COLUMN {name} TEXT"
+                        )
+                if "file_data" not in columns:
+                    self.connection.execute(
+                        "ALTER TABLE pending ADD COLUMN file_data BLOB"
+                    )
                 # Never replay unsent work using an attempt recovered outside
                 # its dispatch lifetime. Native jobs with a correlated ID are
                 # polled rather than submitted again.
@@ -133,14 +146,22 @@ class Journal:
         sender_override: str | None = None,
         reply_ref: str | None = None,
         fallback_body: str | None = None,
+        attachment: tuple[str | None, str | None, str | None, bytes] | None = None,
     ) -> None:
-        """Bind body, native reply target and attribution to one immutable attempt."""
+        """Bind body, native reply target, attribution and attachment to one immutable attempt."""
         identity = self.identity(provenance)
         encoded = msgspec.json.encode(provenance).decode()
+        file_kind, file_name, file_mime, file_data = attachment or (
+            None,
+            None,
+            None,
+            None,
+        )
         with self.lock, self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             row = self.connection.execute(
-                "SELECT provenance, chat, body, sender_override, reply_ref, fallback_body "
+                "SELECT provenance, chat, body, sender_override, reply_ref, fallback_body, "
+                "file_kind, file_name, file_mime, file_data "
                 "FROM pending WHERE identity=?",
                 (identity,),
             ).fetchone()
@@ -152,6 +173,10 @@ class Journal:
                     sender_override,
                     reply_ref,
                     fallback_body,
+                    file_kind,
+                    file_name,
+                    file_mime,
+                    file_data,
                 ):
                     raise ValueError(
                         "Chatmail attempt payload contradicts its queued identity"
@@ -165,8 +190,8 @@ class Journal:
             self.connection.execute(
                 "INSERT INTO pending "
                 "(identity, provenance, chat, body, status, native, sender_override, "
-                "reply_ref, fallback_body) "
-                "VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?, ?)",
+                "reply_ref, fallback_body, file_kind, file_name, file_mime, file_data) "
+                "VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     identity,
                     encoded,
@@ -175,6 +200,10 @@ class Journal:
                     sender_override,
                     reply_ref,
                     fallback_body,
+                    file_kind,
+                    file_name,
+                    file_mime,
+                    file_data,
                 ),
             )
 
