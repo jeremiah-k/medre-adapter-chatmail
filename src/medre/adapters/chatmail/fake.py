@@ -17,6 +17,10 @@ from .adapter import ChatmailAdapter, validate_payload
 from .config import ChatmailConfig, chat_id
 from .startup_info import build_startup_info
 
+#: Maximum history size for the fake's delivery records, mirroring the
+#: bounded tracking lists of the core fake adapters.
+_FAKE_HISTORY_LIMIT = 1000
+
 
 class FakeChatmailAdapter(ChatmailAdapter):
     def __init__(self, adapter_id: str, config: ChatmailConfig | None = None) -> None:
@@ -46,15 +50,19 @@ class FakeChatmailAdapter(ChatmailAdapter):
         if descriptor is not None:
             # The offline lane drives the same seam staging as the real
             # delivery leg: bytes load under one transfer permit and the
-            # policy deadline; content is never fabricated.
+            # policy deadline, and the measured length is recorded against
+            # the claimed descriptor facts. Content is never fabricated and
+            # never retained: the fake keeps no durable journal, so the
+            # journaled half of the real delivery leg stays native-owned.
             _kind, _filename, _mime, data = await self._stage_attachment(
                 result, descriptor
             )
             self.delivered_attachments.append(
                 (descriptor.kind, descriptor.filename, len(data))
             )
+            del self.delivered_attachments[:-_FAKE_HISTORY_LIMIT]
         self.delivered_payloads.append(result)
-        del self.delivered_payloads[:-1000]
+        del self.delivered_payloads[:-_FAKE_HISTORY_LIMIT]
         return AdapterHandoffResult(
             native_message_id=f"fake-chatmail:{uuid4().hex}",
             native_channel_id=result.target_channel,

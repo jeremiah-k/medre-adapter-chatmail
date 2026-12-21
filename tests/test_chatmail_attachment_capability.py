@@ -84,6 +84,42 @@ def test_fake_make_event_builds_file_events(config, context):
     assert descriptor.size_bytes == 3
 
 
+async def test_fake_bounds_attachment_records(config, context):
+    """Delivered attachment records are bounded like the payload history."""
+    ctx, _ = context
+    content = StubContent()
+    ctx.attachments = make_seam(content=content)
+    fake = FakeChatmailAdapter("mail", config)
+    await fake.start(ctx)
+    try:
+        for number in range(1, 1002):
+            event_id = f"event-{number}"
+            content.blobs[(event_id, FILE_REF)] = PHOTO_BYTES + bytes(number % 256)
+            await fake.deliver(
+                rendered(
+                    payload={
+                        "text": "A photo",
+                        "chat_id": 10,
+                        ATTACHMENT_PAYLOAD_KEY: {
+                            "kind": "image",
+                            "filename": "photo.jpg",
+                            "mime_type": "image/jpeg",
+                            "size_bytes": len(PHOTO_BYTES) + (number % 256),
+                            "content_ref": FILE_REF,
+                        },
+                    },
+                    event_id=event_id,
+                )
+            )
+        assert len(fake.delivered_attachments) == 1000
+        assert len(fake.delivered_payloads) == 1000
+        # The oldest record dropped with its payload; the newest survived.
+        assert fake.delivered_attachments[0][2] == len(PHOTO_BYTES) + 2
+        assert fake.delivered_attachments[-1][2] == len(PHOTO_BYTES) + (1001 % 256)
+    finally:
+        await fake.stop()
+
+
 def test_fake_make_event_rejects_mismatched_claims(config, context):
     ctx, _ = context
     fake = FakeChatmailAdapter("mail", config)
