@@ -785,17 +785,30 @@ class ChatmailAdapter(AdapterContract):
                 ) from None
             held = True
         try:
-            await asyncio.to_thread(
-                self.journal.enqueue,
-                provenance,
-                conversation,
-                text,
-                self.config.max_pending,
-                override,
-                reply_ref,
-                reply_fallback,
-                attachment,
+            enqueue_task = asyncio.ensure_future(
+                asyncio.to_thread(
+                    self.journal.enqueue,
+                    provenance,
+                    conversation,
+                    text,
+                    self.config.max_pending,
+                    override,
+                    reply_ref,
+                    reply_fallback,
+                    attachment,
+                )
             )
+            try:
+                await asyncio.shield(enqueue_task)
+            except asyncio.CancelledError:
+                if permit_cm is not None:
+                    # A shutdown cancellation leaves the enqueue comparison
+                    # draining in its worker: hand the held permit to the
+                    # same reaper the staging wait uses, so the cap keeps
+                    # counting the write until it stops, then propagate.
+                    held = False
+                    self._reap_after_read(enqueue_task, permit_cm)
+                raise
         except PendingLimitError:
             raise AdapterSendError(
                 "Chatmail durable queue is full",

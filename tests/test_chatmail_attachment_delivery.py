@@ -415,6 +415,60 @@ async def test_stage_cancellation_keeps_the_load_permit(config, context):
         await adapter.stop()
 
 
+class StalledJournal:
+    """Durable write whose enqueue comparison blocks in a worker."""
+
+    def __init__(self, inner, started, release):
+        self.inner = inner
+        self.started = started
+        self.release = release
+
+    def enqueue(self, *args):
+        self.started.set()
+        self.release.wait(5.0)
+        return self.inner.enqueue(*args)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+async def test_enqueue_cancellation_keeps_the_compare_permit(config, context):
+    """A cancelled enqueue hands the held permit to the reaper like staging."""
+    ctx, _ = context
+    seam = make_seam(content=StubContent({("event", FILE_REF): PHOTO_BYTES}))
+    ctx.attachments = seam
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        started = threading.Event()
+        release = threading.Event()
+        adapter.journal = StalledJournal(adapter.journal, started, release)
+        delivery = asyncio.ensure_future(
+            adapter.deliver(rendered_file_result(attempt()))
+        )
+        assert await asyncio.to_thread(started.wait, 5.0)
+        delivery.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await delivery
+        # The worker keeps comparing stored bytes, and its permit keeps
+        # counting: no replacement transfer can start in its place.
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                async with seam.permits.acquire():
+                    break
+            except AttachmentTransferPermitTimeoutError:
+                assert time.monotonic() < deadline, "permit leaked after cancel"
+                await asyncio.sleep(0.05)
+    finally:
+        await adapter.stop()
+
+
 # ---------------------------------------------------------------------------
 # Native handoff and feedback
 # ---------------------------------------------------------------------------
