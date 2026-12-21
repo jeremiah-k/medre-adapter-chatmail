@@ -675,7 +675,10 @@ class ChatmailAdapter(AdapterContract):
                             continue
                         # Retry failed native downloads without a wakeup-driven
                         # busy loop. InProgress remains owned by native core.
-                        if download == "Failure":
+                        # Charge at most one slot per paced retry. A rejected
+                        # RPC can leave the same Failure snapshot in place.
+                        counted = download == "Failure"
+                        if counted:
                             self._download_failures[key] = (
                                 self._download_failures.get(key, 0) + 1
                             )
@@ -696,10 +699,12 @@ class ChatmailAdapter(AdapterContract):
                             # every poll and blocks newer messages in its
                             # chat forever. No request is in flight; the scan
                             # error makes the runtime wait one polling
-                            # interval before retrying.
-                            self._download_failures[key] = (
-                                self._download_failures.get(key, 0) + 1
-                            )
+                            # interval before retrying. A Failure snapshot
+                            # already counted this interaction above.
+                            if not counted:
+                                self._download_failures[key] = (
+                                    self._download_failures.get(key, 0) + 1
+                                )
                             self._download_requests.pop(key, None)
                             raise RuntimeError(
                                 "Chatmail download was rejected"

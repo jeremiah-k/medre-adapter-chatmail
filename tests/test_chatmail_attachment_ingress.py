@@ -294,6 +294,56 @@ async def test_rejected_available_download_consumes_the_budget(
         await adapter.stop()
 
 
+async def test_a_failure_observation_and_a_rejection_count_one_attempt(
+    config, context, media_blob, monkeypatch
+):
+    """One native interaction consumes at most one budget slot.
+
+    A Failure snapshot is the completed report of the attempt the previous
+    scan requested. When native also refuses the new request, that refusal
+    must not charge the same interaction a second time: the budget still
+    covers exactly three paced interactions before terminal admission.
+    """
+    import medre.adapters.chatmail.adapter as boundary
+
+    clock = [100.0]
+    monkeypatch.setattr(boundary, "monotonic", lambda: clock[0])
+    ctx, _ = context
+    ctx.attachments = make_seam()
+    session = NativeSession(config)
+    real_call = session.call
+
+    async def rejecting_call(name, *args):
+        if name == "download_full_message":
+            session.calls.append((name, args))
+            raise RpcCallError("Chatmail download was rejected by native")
+        return await real_call(name, *args)
+
+    monkeypatch.setattr(session, "call", rejecting_call)
+    adapter = started(config, ctx, session)
+    await adapter.start(ctx)
+    try:
+        session.messages[21] = media_snapshot(21, file=None, downloadState="Failure")
+        for expected in (1, 2, 3):
+            with pytest.raises(RuntimeError):
+                await adapter._scan_chat(10)
+            assert adapter._download_failures[(10, 21)] == expected
+            clock[0] += config.poll_interval_seconds
+        requests = [c for c in session.calls if c[0] == "download_full_message"]
+        assert requests == [("download_full_message", (1, 21))] * 3
+        await adapter._scan_chat(10)
+        call = ctx.admit_inbound.call_args
+        descriptor = descriptor_of(call.args[0])
+        assert descriptor.unavailable_reason == "content_missing"
+        assert descriptor.kind == "image"
+        assert call.kwargs["attachment"] is None
+        assert adapter._cursors[10] == 21
+        assert (10, 21) not in adapter._download_failures
+        assert (10, 21) not in adapter._download_requests
+    finally:
+        await adapter.stop()
+
+
 async def test_failed_terminal_admission_keeps_the_exhausted_budget(
     config, context, media_blob, monkeypatch
 ):
