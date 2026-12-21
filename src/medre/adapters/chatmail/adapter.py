@@ -88,6 +88,12 @@ _MISSING_BLOB = object()
 #: rejected requests consume the budget.
 DOWNLOAD_ATTEMPT_BUDGET = 3
 
+#: How long a shutdown-cancelled staging await may keep the flush loop
+#: waiting for its worker before the scratch file's discard is deferred
+#: to a late cleanup task. A stalled write must not hold adapter shutdown
+#: (and with it native teardown and profile-lease release) indefinitely.
+STAGING_CLEANUP_WAIT_SECONDS = 5.0
+
 
 def validate_payload(
     result: RenderingResult, config: ChatmailConfig
@@ -229,6 +235,15 @@ async def _release_after_read(
         await permit_cm.__aexit__(None, None, None)
 
 
+async def _discard_after_staging(staging: asyncio.Future[str]) -> None:
+    """Discard one scratch file once its stalled staging worker stops."""
+    try:
+        path = await asyncio.shield(staging)
+    except Exception:  # nosec B110 - a failed staging wrote no cleanup target
+        return
+    await asyncio.to_thread(_discard_file, path)
+
+
 def _discard_file(path: str) -> None:
     with contextlib.suppress(OSError):
         os.unlink(path)
@@ -287,6 +302,9 @@ class ChatmailAdapter(AdapterContract):
         # history of a pending item is real. Entries clear when the item
         # completes or turns terminal.
         self._download_failures: dict[tuple[int, int], int] = {}
+        # Late staging workers whose scratch file is discarded only once
+        # the bounded shutdown cleanup wait gave up on them.
+        self._late_cleanups: set[asyncio.Task[None]] = set()
         # Reapers that keep a transfer permit held while a stalled blob
         # read drains past its deadline. Strong references only: asyncio
         # keeps weak ones and would drop a running task.
@@ -815,6 +833,59 @@ class ChatmailAdapter(AdapterContract):
             )
         return (descriptor.kind, descriptor.filename, descriptor.mime_type, stored.data)
 
+    async def _load_journaled_bytes(self, journal: Journal, identity: str) -> Any:
+        """Load one queued attempt's blob under the runtime transfer seam.
+
+        Core's permit doctrine bounds every full-blob read: the journaled
+        copy re-reads the complete bytes at flush time, so it re-enters the
+        same runtime-wide concurrency gate and policy deadline the
+        delivery-time load used. Text-only rows never touch the seam.
+        """
+        seam = self.ctx.attachments if self.ctx is not None else None
+        if seam is None or not seam.policy.enabled:
+            raise AdapterSendError(
+                "Chatmail attachment transfer seam is unavailable",
+                retry_after_seconds=self.config.poll_interval_seconds,
+            )
+        permit_cm = seam.permits.acquire()
+        held = False
+        try:
+            try:
+                await permit_cm.__aenter__()
+            except AttachmentTransferPermitTimeoutError:
+                raise AdapterSendError(
+                    "Chatmail attachment transfer permit is unavailable",
+                    retry_after_seconds=self.config.poll_interval_seconds,
+                ) from None
+            held = True
+            read_task = asyncio.ensure_future(
+                asyncio.to_thread(journal.file_data, identity)
+            )
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(read_task),
+                    seam.policy.transfer_timeout_seconds,
+                )
+            except TimeoutError:
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise AdapterSendError(
+                    "Chatmail attachment transfer exceeded the deadline"
+                ) from None
+            except asyncio.CancelledError:
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise
+        finally:
+            if held:
+                await permit_cm.__aexit__(None, None, None)
+
+    def _defer_staging_discard(self, staging: asyncio.Future[str]) -> None:
+        """Discard one scratch file after its late staging worker stops."""
+        late = asyncio.ensure_future(_discard_after_staging(staging))
+        late.add_done_callback(self._late_cleanups.discard)
+        self._late_cleanups.add(late)
+
     def _reply_id(self, reference: str) -> int | None:
         """Parse a profile-scoped local message ID without accepting aliases."""
         prefix = f"{self._profile}:"
@@ -895,9 +966,14 @@ class ChatmailAdapter(AdapterContract):
                     staged = None
                     staging = None
                     try:
-                        data = await asyncio.to_thread(
-                            journal.file_data, row["identity"]
-                        )
+                        if row["file_kind"] is not None:
+                            data = await self._load_journaled_bytes(
+                                journal, row["identity"]
+                            )
+                        else:
+                            data = await asyncio.to_thread(
+                                journal.file_data, row["identity"]
+                            )
                         if data is not None:
                             # Stage before the uncertain-submission marker: a
                             # staging failure has not reached the native send,
@@ -946,10 +1022,18 @@ class ChatmailAdapter(AdapterContract):
                     finally:
                         if staging is not None and staged is None:
                             # Shutdown cancelled the staging await, but the
-                            # worker still writes the scratch file: wait for
-                            # its eventual path here so cleanup stays complete.
+                            # worker still writes the scratch file: keep the
+                            # wait bounded so a stalled write cannot hold
+                            # adapter shutdown (and with it native teardown
+                            # and profile-lease release) indefinitely. A late
+                            # completion still discards the file.
                             try:
-                                staged = await asyncio.shield(staging)
+                                staged = await asyncio.wait_for(
+                                    asyncio.shield(staging),
+                                    STAGING_CLEANUP_WAIT_SECONDS,
+                                )
+                            except TimeoutError:
+                                self._defer_staging_discard(staging)
                             except Exception:
                                 staged = None
                         if staged is not None:

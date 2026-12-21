@@ -3,6 +3,7 @@
 import asyncio
 import os
 import threading
+import time
 from datetime import datetime, timezone
 
 import msgspec
@@ -349,6 +350,96 @@ async def test_flush_cancel_still_discards_the_eventual_staging_file(
             for entry in os.scandir(config.state_dir)
         )
         assert adapter.journal.rows()[0]["status"] == "queued"
+    finally:
+        await adapter.stop()
+
+
+async def test_flush_reads_journaled_bytes_under_the_transfer_permit(
+    config, context
+):
+    """The full-blob journal read re-enters the runtime concurrency gate."""
+    ctx, _ = context
+    content = StubContent({("event", FILE_REF): PHOTO_BYTES})
+    seam = make_seam(content=content)
+    ctx.attachments = seam
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(rendered_file_result(attempt()))
+        # The single permit is occupied: the journaled read waits like any
+        # other binary transfer instead of bypassing the gate.
+        async with seam.permits.acquire():
+            with pytest.raises(AdapterSendError) as excinfo:
+                await adapter._flush()
+            assert excinfo.value.transient
+        assert adapter.journal.rows()[0]["status"] == "queued"
+        assert not any(
+            entry.name.startswith("chatmail-send-")
+            for entry in os.scandir(config.state_dir)
+        )
+        # Once the gate frees, the same flush submits the attempt.
+        await adapter._flush()
+        assert adapter.journal.rows()[0]["status"] == "pending"
+    finally:
+        await adapter.stop()
+
+
+async def test_flush_bounds_a_stalled_staging_cleanup(
+    config, context, monkeypatch
+):
+    """A stalled staging write cannot hold the cancelled flush forever."""
+    import medre.adapters.chatmail.adapter as boundary
+
+    ctx, _ = context
+    content = StubContent({("event", FILE_REF): PHOTO_BYTES})
+    ctx.attachments = make_seam(content=content)
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(rendered_file_result(attempt()))
+
+        staging_started = threading.Event()
+        release_stage = threading.Event()
+        original_stage = boundary._stage_file
+
+        def stalled_stage(state_dir, data):
+            path = original_stage(state_dir, data)
+            staging_started.set()
+            release_stage.wait(10.0)
+            return path
+
+        monkeypatch.setattr(boundary, "_stage_file", stalled_stage)
+        monkeypatch.setattr(boundary, "STAGING_CLEANUP_WAIT_SECONDS", 0.05)
+        flush = asyncio.ensure_future(adapter._flush())
+        assert await asyncio.to_thread(staging_started.wait, 5.0)
+        flush.cancel()
+        start = time.monotonic()
+        with pytest.raises(asyncio.CancelledError):
+            await flush
+        # The bounded cleanup gave up on the stalled worker promptly; the
+        # late completion still removes the file it wrote.
+        assert time.monotonic() - start < 5.0
+        staged = [
+            entry.path
+            for entry in os.scandir(config.state_dir)
+            if entry.name.startswith("chatmail-send-")
+        ]
+        assert staged
+        release_stage.set()
+        deadline = time.monotonic() + 5.0
+        while staged:
+            # os.path.exists is blocking in async code; poll the listing.
+            staged = [
+                entry.path
+                for entry in os.scandir(config.state_dir)
+                if entry.name.startswith("chatmail-send-")
+            ]
+            if not staged:
+                break
+            assert time.monotonic() < deadline, "late cleanup never discarded"
+            await asyncio.sleep(0.05)
     finally:
         await adapter.stop()
 
