@@ -809,12 +809,17 @@ class ChatmailAdapter(AdapterContract):
             raise AdapterPermanentError(
                 "Chatmail attachment exceeds the configured attachment budget"
             )
+        # Only a validated retained reference loads bytes; a descriptor
+        # without one fails closed instead of manufacturing a reference.
+        content_ref = descriptor.content_ref
+        if not isinstance(content_ref, str):
+            raise AdapterPermanentError(
+                "Chatmail attachment delivery requires a retained content reference"
+            )
         try:
             async with seam.permits.acquire():
                 stored = await asyncio.wait_for(
-                    seam.content.load_for_event(
-                        result.event_id, descriptor.content_ref
-                    ),
+                    seam.content.load_for_event(result.event_id, content_ref),
                     seam.policy.transfer_timeout_seconds,
                 )
         except AttachmentTransferPermitTimeoutError:
@@ -836,13 +841,18 @@ class ChatmailAdapter(AdapterContract):
             )
         return (descriptor.kind, descriptor.filename, descriptor.mime_type, stored.data)
 
-    async def _load_journaled_bytes(self, journal: Journal, identity: str) -> Any:
+    async def _load_journaled_bytes(
+        self, journal: Journal, identity: str
+    ) -> tuple[bytes | None, str | None]:
         """Load one queued attempt's blob under the runtime transfer seam.
 
         Core's permit doctrine bounds every full-blob read: the journaled
         copy re-reads the complete bytes at flush time, so it re-enters the
         same runtime-wide concurrency gate and policy deadline the
         delivery-time load used. Text-only rows never touch the seam.
+
+        Refuse missing or over-budget journal data before native submission.
+        A file attempt must never silently turn into a caption-only send.
         """
         seam = self.ctx.attachments if self.ctx is not None else None
         if seam is None or not seam.policy.enabled:
@@ -865,7 +875,7 @@ class ChatmailAdapter(AdapterContract):
                 asyncio.to_thread(journal.file_data, identity)
             )
             try:
-                return await asyncio.wait_for(
+                data = await asyncio.wait_for(
                     asyncio.shield(read_task),
                     seam.policy.transfer_timeout_seconds,
                 )
@@ -882,6 +892,11 @@ class ChatmailAdapter(AdapterContract):
         finally:
             if held:
                 await permit_cm.__aexit__(None, None, None)
+        if data is None:
+            return None, "attachment_missing"
+        if len(data) > seam.policy.max_attachment_bytes:
+            return None, "oversized"
+        return data, None
 
     def _defer_staging_discard(self, staging: asyncio.Future[str]) -> None:
         """Discard one scratch file after its late staging worker stops."""
@@ -968,90 +983,99 @@ class ChatmailAdapter(AdapterContract):
                             body = row["fallback_body"]
                     staged = None
                     staging = None
-                    try:
-                        if row["file_kind"] is not None:
-                            data = await self._load_journaled_bytes(
-                                journal, row["identity"]
-                            )
-                        else:
-                            data = await asyncio.to_thread(
-                                journal.file_data, row["identity"]
-                            )
-                        if data is not None:
-                            # Stage before the uncertain-submission marker: a
-                            # staging failure has not reached the native send,
-                            # so the attempt stays cleanly retryable. The
-                            # await is shielded so a shutdown cancellation can
-                            # still observe the worker's eventual path.
-                            staging = asyncio.ensure_future(
-                                asyncio.to_thread(
-                                    _stage_file, self.config.state_dir, data
-                                )
-                            )
-                            staged = await asyncio.shield(staging)
+                    data = None
+                    refused = None
+                    if row["file_kind"] is not None:
+                        data, refused = await self._load_journaled_bytes(
+                            journal, row["identity"]
+                        )
+                    # Text-only rows never read a staged blob.
+                    if refused is not None:
+                        # An unusable attachment never degrades the message to
+                        # a bare caption nor sends over-cap bytes: the queued
+                        # attempt turns terminal through the existing feedback
+                        # path instead of reaching native.
                         await asyncio.to_thread(
-                            journal.update, row["identity"], "submitting"
+                            journal.update, row["identity"], refused
                         )
-                        # Commit the claim immediately before invoking native send.
-                        # A crash or RPC rejection after this point is uncertain.
-                        message = {"text": body}
-                        if quote_id is not None:
-                            message["quotedMessageId"] = quote_id
-                        if row["sender_override"] is not None:
-                            message["overrideSenderName"] = row["sender_override"]
-                        if staged is not None:
-                            viewtype = _SEND_VIEWTYPES.get(row["file_kind"])
-                            if viewtype is not None:
-                                message["viewtype"] = viewtype
-                            if row["file_name"]:
-                                message["filename"] = row["file_name"]
-                            else:
-                                # A descriptor without a filename would send the
-                                # extensionless scratch name; derive a stable
-                                # name from the validated MIME type instead.
-                                message["filename"] = _fallback_filename(
-                                    row["file_mime"]
+                        row["status"] = refused
+                    else:
+                        try:
+                            if data is not None:
+                                # Stage before the uncertain-submission marker: a
+                                # staging failure has not reached the native send,
+                                # so the attempt stays cleanly retryable. The
+                                # await is shielded so a shutdown cancellation can
+                                # still observe the worker's eventual path.
+                                staging = asyncio.ensure_future(
+                                    asyncio.to_thread(
+                                        _stage_file, self.config.state_dir, data
+                                    )
                                 )
-                            message["file"] = staged
-                        message_id = await session.call(
-                            "send_msg",
-                            self.config.account_id,
-                            row["chat"],
-                            message,
+                                staged = await asyncio.shield(staging)
+                            await asyncio.to_thread(
+                                journal.update, row["identity"], "submitting"
+                            )
+                            # Commit the claim immediately before invoking native send.
+                            # A crash or RPC rejection after this point is uncertain.
+                            message = {"text": body}
+                            if quote_id is not None:
+                                message["quotedMessageId"] = quote_id
+                            if row["sender_override"] is not None:
+                                message["overrideSenderName"] = row["sender_override"]
+                            if staged is not None:
+                                viewtype = _SEND_VIEWTYPES.get(row["file_kind"])
+                                if viewtype is not None:
+                                    message["viewtype"] = viewtype
+                                if row["file_name"]:
+                                    message["filename"] = row["file_name"]
+                                else:
+                                    # A descriptor without a filename would send the
+                                    # extensionless scratch name; derive a stable
+                                    # name from the validated MIME type instead.
+                                    message["filename"] = _fallback_filename(
+                                        row["file_mime"]
+                                    )
+                                message["file"] = staged
+                            message_id = await session.call(
+                                "send_msg",
+                                self.config.account_id,
+                                row["chat"],
+                                message,
+                            )
+                        except RpcCallError:
+                            session.wake.set()
+                            continue
+                        finally:
+                            if staging is not None and staged is None:
+                                # Shutdown cancelled the staging await, but the
+                                # worker still writes the scratch file: keep the
+                                # wait bounded so a stalled write cannot hold
+                                # adapter shutdown (and with it native teardown
+                                # and profile-lease release) indefinitely. A late
+                                # completion still discards the file.
+                                try:
+                                    staged = await asyncio.wait_for(
+                                        asyncio.shield(staging),
+                                        STAGING_CLEANUP_WAIT_SECONDS,
+                                    )
+                                except TimeoutError:
+                                    self._defer_staging_discard(staging)
+                                except Exception:
+                                    staged = None
+                            if staged is not None:
+                                # The native send copies the file into its own
+                                # blob store before the RPC returns; any earlier
+                                # failure must not leave plaintext bytes behind.
+                                await asyncio.to_thread(_discard_file, staged)
+                        if type(message_id) is not int or message_id <= 9:
+                            raise SessionError(
+                                "Chatmail returned an invalid queued message ID"
+                            )
+                        await asyncio.to_thread(
+                            journal.update, row["identity"], "pending", message_id
                         )
-                    except RpcCallError:
-                        session.wake.set()
-                        continue
-                    finally:
-                        if staging is not None and staged is None:
-                            # Shutdown cancelled the staging await, but the
-                            # worker still writes the scratch file: keep the
-                            # wait bounded so a stalled write cannot hold
-                            # adapter shutdown (and with it native teardown
-                            # and profile-lease release) indefinitely. A late
-                            # completion still discards the file.
-                            try:
-                                staged = await asyncio.wait_for(
-                                    asyncio.shield(staging),
-                                    STAGING_CLEANUP_WAIT_SECONDS,
-                                )
-                            except TimeoutError:
-                                self._defer_staging_discard(staging)
-                            except Exception:
-                                staged = None
-                        if staged is not None:
-                            # The native send copies the file into its own
-                            # blob store before the RPC returns; any earlier
-                            # failure must not leave plaintext bytes behind.
-                            await asyncio.to_thread(_discard_file, staged)
-                    if type(message_id) is not int or message_id <= 9:
-                        raise SessionError(
-                            "Chatmail returned an invalid queued message ID"
-                        )
-                    await asyncio.to_thread(
-                        journal.update, row["identity"], "pending", message_id
-                    )
-                    row["status"], row["native"] = "pending", message_id
+                        row["status"], row["native"] = "pending", message_id
             if row["status"] == "pending":
                 try:
                     snapshot = await session.call(
@@ -1090,6 +1114,24 @@ class ChatmailAdapter(AdapterContract):
                     attempt_provenance=provenance,
                     outcome="abandoned",
                     error="Chatmail queued attempt expired before native submission; message was not sent",
+                )
+            elif row["status"] == "oversized":
+                feedback = DeferredHandoffFailed(
+                    attempt_provenance=provenance,
+                    outcome="permanent_failed",
+                    error=(
+                        "Chatmail attachment exceeds the currently configured "
+                        "budget; the queued message was not sent"
+                    ),
+                )
+            elif row["status"] == "attachment_missing":
+                feedback = DeferredHandoffFailed(
+                    attempt_provenance=provenance,
+                    outcome="permanent_failed",
+                    error=(
+                        "Chatmail staged attachment bytes are unavailable; "
+                        "the queued message was not sent"
+                    ),
                 )
             elif row["status"] in {"submitting", "abandoned"}:
                 feedback = DeferredHandoffFailed(

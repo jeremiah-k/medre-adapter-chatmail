@@ -107,10 +107,8 @@ class Journal:
                     self.connection.execute(
                         "ALTER TABLE pending ADD COLUMN fallback_body TEXT"
                     )
-                # Attachment attempts stage their bytes durably in the row so
-                # a queued attempt survives restarts without a filesystem
-                # contract; per-row bytes stay bounded by the runtime's
-                # per-attachment budget enforced at delivery admission.
+                # The journal owns the bytes until submission or expiry.
+                # Reopening the journal never replays an old queued attempt.
                 for name in ("file_kind", "file_name", "file_mime"):
                     if name not in columns:
                         self.connection.execute(

@@ -11,7 +11,10 @@ import pytest
 from attachment_seam import FILE_REF, PHOTO_BYTES, StubContent, make_seam
 from conftest import ManualIngressAdapter, NativeSession, attempt, rendered
 from medre.core.contracts.adapter import AdapterPermanentError, AdapterSendError
-from medre.core.contracts.delivery import DeferredHandoffCompleted
+from medre.core.contracts.delivery import (
+    DeferredHandoffCompleted,
+    DeferredHandoffFailed,
+)
 from medre.core.events.attachments import (
     ATTACHMENT_PAYLOAD_KEY,
     attachment_descriptor_from_event_payload,
@@ -436,6 +439,83 @@ async def test_flush_bounds_a_stalled_staging_cleanup(config, context, monkeypat
                 break
             assert time.monotonic() < deadline, "late cleanup never discarded"
             await asyncio.sleep(0.05)
+    finally:
+        await adapter.stop()
+
+
+async def test_flush_refuses_journaled_bytes_over_the_current_budget(config, context):
+    """A budget tightened after admission never sends over-cap bytes."""
+    ctx, _ = context
+    content = StubContent({("event", FILE_REF): PHOTO_BYTES})
+    ctx.attachments = make_seam(content=content)
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(rendered_file_result(attempt()))
+        # Exercise the flush-time limit independently of admission.
+        ctx.attachments = make_seam(max_attachment_bytes=8)
+        await adapter._flush()
+        assert not session.sent
+        assert not any(
+            entry.name.startswith("chatmail-send-")
+            for entry in os.scandir(config.state_dir)
+        )
+        feedback = ctx.report_delivery_feedback.call_args.args[0]
+        assert isinstance(feedback, DeferredHandoffFailed)
+        assert feedback.outcome == "permanent_failed"
+        assert "budget" in feedback.error
+        assert not adapter.journal.rows()
+    finally:
+        await adapter.stop()
+
+
+async def test_flush_refuses_a_missing_journaled_blob(config, context, monkeypatch):
+    """A lost staged blob must not degrade the message to a bare caption."""
+    ctx, _ = context
+    content = StubContent({("event", FILE_REF): PHOTO_BYTES})
+    ctx.attachments = make_seam(content=content)
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(rendered_file_result(attempt()))
+        monkeypatch.setattr(adapter.journal, "file_data", lambda identity: None)
+        await adapter._flush()
+        assert not session.sent
+        assert not any(
+            entry.name.startswith("chatmail-send-")
+            for entry in os.scandir(config.state_dir)
+        )
+        feedback = ctx.report_delivery_feedback.call_args.args[0]
+        assert isinstance(feedback, DeferredHandoffFailed)
+        assert feedback.outcome == "permanent_failed"
+        assert not adapter.journal.rows()
+    finally:
+        await adapter.stop()
+
+
+async def test_flush_text_rows_never_read_a_blob(config, context, monkeypatch):
+    """Text-only attempts submit without touching staged attachment bytes."""
+    ctx, _ = context
+    ctx.attachments = make_seam()
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(rendered(attempt()))
+        reads: list[str] = []
+        original = adapter.journal.file_data
+
+        def spy(identity):
+            reads.append(identity)
+            return original(identity)
+
+        monkeypatch.setattr(adapter.journal, "file_data", spy)
+        await adapter._flush()
+        assert reads == []
+        assert session.sent and session.sent[0][2]["text"] == "Rendered message"
+        assert adapter.journal.rows()[0]["status"] == "pending"
     finally:
         await adapter.stop()
 
