@@ -1,5 +1,7 @@
 """Shared seam stubs for the Chatmail attachment tests."""
 
+import hashlib
+
 from medre.core.ingress import (
     AttachmentContentUnavailableError,
     AttachmentPolicyState,
@@ -29,7 +31,29 @@ class StubContent:
         return StoredAttachmentContent(content_ref, len(data), data)
 
 
-def make_seam(*, enabled=True, max_attachment_bytes=1024, timeout=5.0, content=None):
+class RetainedContent(StubContent):
+    """Association-scoped retained content that mints core content refs.
+
+    The live two-profile harness has no core storage between admission and
+    rendering, so it retains admitted bytes itself the way core admission
+    would: content-addressed SHA-256 references, association-scoped loads.
+    """
+
+    def retain(self, event_id: str, data: bytes) -> str:
+        content_ref = "sha256:" + hashlib.sha256(data).hexdigest()
+        self.blobs[(event_id, content_ref)] = data
+        return content_ref
+
+
+def make_seam(
+    *,
+    enabled=True,
+    max_attachment_bytes=1024,
+    timeout=5.0,
+    content=None,
+    max_concurrent=1,
+    acquire_timeout=0.05,
+):
     policy = AttachmentPolicyState(
         enabled=enabled,
         max_attachment_bytes=max_attachment_bytes,
@@ -38,7 +62,7 @@ def make_seam(*, enabled=True, max_attachment_bytes=1024, timeout=5.0, content=N
     return AttachmentRuntimeSeam(
         policy=policy,
         permits=AttachmentTransferPermits(
-            max_concurrent=1, acquire_timeout_seconds=0.05
+            max_concurrent=max_concurrent, acquire_timeout_seconds=acquire_timeout
         ),
         content=content if content is not None else StubContent(),
     )

@@ -30,9 +30,9 @@ MEDRE_CHATMAIL_TEST_CONFIG=/private/chatmail-live.json \
   --editable chatmail=. chatmail -- -m live tests/test_live.py -q
 ```
 
-The test sends nonce text in both directions. It observes native ingress through
+The tests send nonce text in both directions. They observe native ingress through
 the adapter, deferred SMTP handoff feedback, and independent native peer receipt.
-The fixture must select the same group in both profiles. Its core admission/checkpoint callbacks are test sinks; it does not claim a full
+The fixture must select the same group in both profiles. Their core admission/checkpoint callbacks are test sinks; they do not claim a full
 routed core-storage proof. Queue correlation uses a temporary real SQLite journal.
 
 The [official Docker relay](https://github.com/chatmail/docker) is a deployment
@@ -82,6 +82,33 @@ authenticate the retained observations.
 
 This local-relay evidence does not qualify the official Chatmail deployment,
 sustained load, or a full routed core-storage path.
+
+## Attachment media qualification
+
+The second case runs on the same profiles and fixture and carries a small PNG
+in both directions. Inbound, the adapter admits the image through the runtime
+attachment seam with verified bytes, and the profile's native `dc.db-blobs`
+store gains exactly those bytes. Outbound, the renderer derives a native media
+reply from the retained content, the adapter's deferred delivery accepts it
+and the completion feedback confirms the native handoff, and the peer's own
+download returns byte-identical content. Byte identity is the observation
+standard;
+queue acceptance and relay acceptance never substitute for it.
+
+The media case requires a single-account bot profile matching the fixture's
+`bot_account_id`: capture-config selection weighs the account registry before
+blob state, so a multi-account profile would refuse for account reasons and
+the case could not attribute its closing refusal to the blob state it
+produced. The case validates the bot profile's registry before any session
+starts.
+
+Media traffic leaves the bot profile blob-bearing. The case then asserts the
+documented stopped-state contract on that live profile: capture-config
+selection refuses a profile whose `dc.db-blobs` directory is nonempty and
+requires a coherent native export. The refusal contract is unchanged by
+attachment carriage; the case observes it holding on real native state, so a
+media-carrying profile is never silently eligible for the narrowly qualified
+single-account, no-blob capture boundary.
 
 ## Independent recipient qualification
 
