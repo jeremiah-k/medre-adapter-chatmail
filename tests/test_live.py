@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import tomllib
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -314,6 +315,22 @@ async def test_live_media_roundtrip_pins_blob_refusal_contract(tmp_path):
         state_dir=str(tmp_path),
         relay_prefix="[{origin_label}] {sender}: ",
         poll_interval_seconds=0.2,
+    )
+    # Capture selection weighs the account registry before blob state, so
+    # the closing refusal is attributable to this case's media only when the
+    # fixture's bot profile carries exactly the configured account.
+    registry = tomllib.loads(
+        await asyncio.to_thread(
+            (Path(settings["bot_accounts_dir"]) / "accounts.toml").read_text
+        )
+    )
+    assert (
+        registry.get("accounts_order") == [bot_config.account_id]
+        and len(registry.get("accounts", [])) == 1
+    ), (
+        "the live media fixture requires a single-account bot profile: "
+        "a multi-account registry refuses capture selection for account "
+        "reasons before blob state"
     )
     peer_config = ChatmailConfig(
         "peer",

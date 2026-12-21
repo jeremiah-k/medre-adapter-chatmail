@@ -94,6 +94,13 @@ durable queue and hands them to native `send_msg`, and the peer's own download
 returns byte-identical content. Byte identity is the observation standard;
 queue acceptance and relay acceptance never substitute for it.
 
+The media case requires a single-account bot profile matching the fixture's
+`bot_account_id`: capture-config selection weighs the account registry before
+blob state, so a multi-account profile would refuse for account reasons and
+the case could not attribute its closing refusal to the blob state it
+produced. The case validates the bot profile's registry before any session
+starts.
+
 Media traffic leaves the bot profile blob-bearing. The case then asserts the
 documented stopped-state contract on that live profile: capture-config
 selection refuses a profile whose `dc.db-blobs` directory is nonempty and
