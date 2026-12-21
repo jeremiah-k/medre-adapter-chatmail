@@ -160,6 +160,34 @@ def validate_payload(
     )
 
 
+#: Stable suffixes for descriptors that carry no filename, keyed by the
+#: validated MIME type; unknown types keep a neutral binary name rather
+#: than the extensionless scratch name native would otherwise derive.
+_MIME_FALLBACK_SUFFIXES = {
+    "application/json": ".json",
+    "application/octet-stream": ".bin",
+    "application/pdf": ".pdf",
+    "application/zip": ".zip",
+    "audio/mpeg": ".mp3",
+    "audio/ogg": ".ogg",
+    "audio/wav": ".wav",
+    "image/gif": ".gif",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "text/html": ".html",
+    "text/plain": ".txt",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+}
+
+
+def _fallback_filename(mime_type: str | None) -> str:
+    """Derive a stable native filename when the descriptor has none."""
+    suffix = _MIME_FALLBACK_SUFFIXES.get(mime_type or "", ".bin")
+    return f"chatmail-attachment{suffix}"
+
+
 #: Canonical attachment kinds mapped to the native send draft's view types.
 _SEND_VIEWTYPES = {
     "image": "Image",
@@ -810,31 +838,47 @@ class ChatmailAdapter(AdapterContract):
                         else:
                             body = row["fallback_body"]
                     staged = None
-                    if row["file_data"] is not None:
-                        # Stage before the uncertain-submission marker: a
-                        # staging failure has not reached the native send,
-                        # so the attempt stays cleanly retryable.
-                        staged = await asyncio.to_thread(
-                            _stage_file, self.config.state_dir, row["file_data"]
-                        )
-                    await asyncio.to_thread(
-                        journal.update, row["identity"], "submitting"
-                    )
-                    # Commit the claim immediately before invoking native send.
-                    # A crash or RPC rejection after this point is uncertain.
-                    message = {"text": body}
-                    if quote_id is not None:
-                        message["quotedMessageId"] = quote_id
-                    if row["sender_override"] is not None:
-                        message["overrideSenderName"] = row["sender_override"]
-                    if staged is not None:
-                        viewtype = _SEND_VIEWTYPES.get(row["file_kind"])
-                        if viewtype is not None:
-                            message["viewtype"] = viewtype
-                        if row["file_name"]:
-                            message["filename"] = row["file_name"]
-                        message["file"] = staged
+                    staging = None
                     try:
+                        data = await asyncio.to_thread(
+                            journal.file_data, row["identity"]
+                        )
+                        if data is not None:
+                            # Stage before the uncertain-submission marker: a
+                            # staging failure has not reached the native send,
+                            # so the attempt stays cleanly retryable. The
+                            # await is shielded so a shutdown cancellation can
+                            # still observe the worker's eventual path.
+                            staging = asyncio.ensure_future(
+                                asyncio.to_thread(
+                                    _stage_file, self.config.state_dir, data
+                                )
+                            )
+                            staged = await asyncio.shield(staging)
+                        await asyncio.to_thread(
+                            journal.update, row["identity"], "submitting"
+                        )
+                        # Commit the claim immediately before invoking native send.
+                        # A crash or RPC rejection after this point is uncertain.
+                        message = {"text": body}
+                        if quote_id is not None:
+                            message["quotedMessageId"] = quote_id
+                        if row["sender_override"] is not None:
+                            message["overrideSenderName"] = row["sender_override"]
+                        if staged is not None:
+                            viewtype = _SEND_VIEWTYPES.get(row["file_kind"])
+                            if viewtype is not None:
+                                message["viewtype"] = viewtype
+                            if row["file_name"]:
+                                message["filename"] = row["file_name"]
+                            else:
+                                # A descriptor without a filename would send the
+                                # extensionless scratch name; derive a stable
+                                # name from the validated MIME type instead.
+                                message["filename"] = _fallback_filename(
+                                    row["file_mime"]
+                                )
+                            message["file"] = staged
                         message_id = await session.call(
                             "send_msg",
                             self.config.account_id,
@@ -845,9 +889,18 @@ class ChatmailAdapter(AdapterContract):
                         session.wake.set()
                         continue
                     finally:
+                        if staging is not None and staged is None:
+                            # Shutdown cancelled the staging await, but the
+                            # worker still writes the scratch file: wait for
+                            # its eventual path here so cleanup stays complete.
+                            try:
+                                staged = await asyncio.shield(staging)
+                            except Exception:
+                                staged = None
                         if staged is not None:
                             # The native send copies the file into its own
-                            # blob store before the RPC returns.
+                            # blob store before the RPC returns; any earlier
+                            # failure must not leave plaintext bytes behind.
                             await asyncio.to_thread(_discard_file, staged)
                     if type(message_id) is not int or message_id <= 9:
                         raise SessionError(

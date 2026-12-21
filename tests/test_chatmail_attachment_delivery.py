@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import threading
 from datetime import datetime, timezone
 
 import pytest
@@ -179,7 +180,7 @@ async def test_deliver_stages_retained_bytes_through_the_seam(config, context):
         await adapter.deliver(result)
         assert content.calls == [(result.event_id, FILE_REF)]
         rows = adapter.journal.rows()
-        assert rows and rows[0]["file_data"] == PHOTO_BYTES
+        assert rows and adapter.journal.file_data(rows[0]["identity"]) == PHOTO_BYTES
         assert rows[0]["file_name"] == "photo.jpg"
         assert rows[0]["file_mime"] == "image/jpeg"
         assert rows[0]["status"] == "queued"
@@ -280,6 +281,81 @@ async def test_flush_sends_the_staged_file_and_cleans_up(config, context):
             for entry in os.scandir(config.state_dir)
         )
         assert adapter.journal.rows()[0]["status"] == "pending"
+    finally:
+        await adapter.stop()
+
+
+async def test_flush_cancel_still_discards_the_eventual_staging_file(
+    config, context, monkeypatch
+):
+    """A shutdown cancellation must not orphan the staging worker's file."""
+    import medre.adapters.chatmail.adapter as boundary
+
+    ctx, _ = context
+    content = StubContent({("event", FILE_REF): PHOTO_BYTES})
+    ctx.attachments = make_seam(content=content)
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(rendered_file_result(attempt()))
+
+        staging_started = threading.Event()
+        release_stage = threading.Event()
+        original_stage = boundary._stage_file
+
+        def slow_stage(state_dir, data):
+            path = original_stage(state_dir, data)
+            staging_started.set()
+            release_stage.wait(5.0)
+            return path
+
+        monkeypatch.setattr(boundary, "_stage_file", slow_stage)
+        flush = asyncio.ensure_future(adapter._flush())
+        assert await asyncio.to_thread(staging_started.wait, 5.0)
+        flush.cancel()
+        # The cancelled staging await does not stop the worker: the flush
+        # task must wait for the file it wrote and remove it before dying.
+        release_stage.set()
+        with pytest.raises(asyncio.CancelledError):
+            await flush
+        assert not any(
+            entry.name.startswith("chatmail-send-")
+            for entry in os.scandir(config.state_dir)
+        )
+        assert adapter.journal.rows()[0]["status"] == "queued"
+    finally:
+        await adapter.stop()
+
+
+async def test_flush_derives_a_filename_from_the_mime_type(config, context):
+    """A descriptor without a filename keeps a stable, typed native name."""
+    ctx, _ = context
+    content = StubContent({("event", FILE_REF): PHOTO_BYTES})
+    ctx.attachments = make_seam(content=content)
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        result = rendered(
+            attempt(),
+            payload={
+                "text": "A photo",
+                "chat_id": 10,
+                ATTACHMENT_PAYLOAD_KEY: {
+                    "kind": "file",
+                    "mime_type": "application/pdf",
+                    "size_bytes": len(PHOTO_BYTES),
+                    "content_ref": FILE_REF,
+                },
+            },
+        )
+        await adapter.deliver(result)
+        rows = adapter.journal.rows()
+        assert rows[0]["file_name"] is None
+        await adapter._flush()
+        draft = session.sent[0][2]
+        assert draft["filename"] == "chatmail-attachment.pdf"
     finally:
         await adapter.stop()
 

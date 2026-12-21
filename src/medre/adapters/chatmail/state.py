@@ -208,13 +208,24 @@ class Journal:
             )
 
     def rows(self) -> list[dict[str, Any]]:
+        """List retained attempts without materializing staged attachment bytes."""
         with self.lock:
             return [
                 dict(row)
                 for row in self.connection.execute(
-                    "SELECT * FROM pending ORDER BY rowid"
+                    "SELECT identity, provenance, chat, body, status, native, "
+                    "sender_override, reply_ref, fallback_body, "
+                    "file_kind, file_name, file_mime FROM pending ORDER BY rowid"
                 )
             ]
+
+    def file_data(self, identity: str) -> bytes | None:
+        """Return one attempt's staged bytes, fetched only when staging it."""
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT file_data FROM pending WHERE identity=?", (identity,)
+            ).fetchone()
+            return None if row is None else row[0]
 
     def update(self, identity: str, status: str, native: int | None = None) -> None:
         with self.lock, self.connection:
