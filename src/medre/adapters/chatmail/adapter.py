@@ -24,11 +24,29 @@ from medre.core.contracts.delivery import (
     DeferredHandoffCompleted,
     DeferredHandoffFailed,
 )
-from medre.core.ingress import IngressProvenance
+from medre.core.events.attachments import (
+    ATTACHMENT_PAYLOAD_KEY,
+    AttachmentDescriptor,
+    AttachmentDescriptorError,
+    attachment_descriptor_from_event_payload,
+    declared_descriptor_from_event_payload,
+)
+from medre.core.ingress import (
+    AttachmentContentUnavailableError,
+    AttachmentTransferPermitTimeoutError,
+    InboundAttachmentContent,
+    IngressProvenance,
+)
 from medre.core.rendering.renderer import RenderingResult
 from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
 
-from .codec import ChatmailCodec, chat_facts, native_id
+from .codec import (
+    MEDIA_VIEW_TYPES,
+    ChatmailCodec,
+    attachment_unavailable,
+    chat_facts,
+    native_id,
+)
 from .config import ChatmailConfig, plain_text, sender_name
 from .session import ChatmailSession, RpcCallError, SessionError
 from .startup_info import build_startup_info
@@ -58,6 +76,9 @@ CAPABILITIES = AdapterCapabilities(
 # Native terminal observations are retained in the journal before reporting
 # them, so a feedback retry never depends on the message still existing.
 _NATIVE_TERMINAL_STATES = {24: "native_failed", 26: "smtp_accepted", 28: "read"}
+
+#: Sentinel returned when a native blob file cannot be read at all.
+_MISSING_BLOB = object()
 
 
 def validate_payload(
@@ -286,6 +307,77 @@ class ChatmailAdapter(AdapterContract):
         self._download_requests.clear()
         session.wake.set()
 
+    async def _resolve_attachment(
+        self, snapshot: Mapping[str, Any], event: Any
+    ) -> tuple[Any, InboundAttachmentContent | None]:
+        """Resolve one decoded media event under the runtime attachment seam.
+
+        Returns the event to admit together with verified bytes, or rewrites
+        the payload to an explicit unavailable descriptor when bytes cannot
+        be supplied. Transient transfer failures raise so the cursor stays
+        pending; missing native blobs record ``content_missing`` and admit.
+        """
+        descriptor = self._pending_descriptor(event)
+        if descriptor is None:
+            return event, None
+        seam = self.ctx.attachments if self.ctx is not None else None
+        if seam is None:
+            return attachment_unavailable(event, "not_retained"), None
+        if not seam.policy.enabled:
+            return attachment_unavailable(event, "policy_disabled"), None
+        cap = seam.policy.max_attachment_bytes
+        declared = descriptor.size_bytes
+        if type(declared) is int and declared > cap:
+            return attachment_unavailable(event, "oversized"), None
+        try:
+            async with seam.permits.acquire():
+                data = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._read_attachment_bytes, snapshot.get("file"), cap
+                    ),
+                    seam.policy.transfer_timeout_seconds,
+                )
+        except AttachmentTransferPermitTimeoutError:
+            raise
+        except TimeoutError:
+            raise RuntimeError(
+                "Chatmail attachment transfer exceeded the deadline"
+            ) from None
+        if data is None:
+            return attachment_unavailable(event, "oversized"), None
+        if data is _MISSING_BLOB:
+            return attachment_unavailable(event, "content_missing"), None
+        return event, InboundAttachmentContent(
+            data=data,
+            declared_size=declared if type(declared) is int else None,
+        )
+
+    @staticmethod
+    def _pending_descriptor(event: Any) -> AttachmentDescriptor | None:
+        """Return the retention-pending descriptor of a decoded media event."""
+        if event.event_kind != "message.file":
+            return None
+        try:
+            return declared_descriptor_from_event_payload(event.payload)
+        except AttachmentDescriptorError:
+            # Already resolved to a complete unavailable fact by decode.
+            return None
+
+    def _read_attachment_bytes(self, path: Any, cap: int) -> Any:
+        """Read at most *cap* bytes from one native blob.
+
+        ``None`` means the file exceeds the cap; ``_MISSING_BLOB`` means it
+        is unreadable. Runs off the event loop while holding a permit.
+        """
+        if not isinstance(path, str) or not path:
+            return _MISSING_BLOB
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(cap + 1)
+        except OSError:
+            return _MISSING_BLOB
+        return None if len(data) > cap else data
+
     async def _checkpoint(
         self, conversation: int, cursor: int, *, update_cursor: bool = True
     ) -> None:
@@ -342,9 +434,12 @@ class ChatmailAdapter(AdapterContract):
                 raise SessionError(
                     "Chatmail message changed conversation during admission"
                 )
-            # A partial text message may become complete using the same
-            # native ID. Keep its cursor pending rather than lose it.
-            if snapshot.get("viewType") == "Text":
+            # A partial text or media message may become complete using the
+            # same native ID. Keep its cursor pending rather than lose it.
+            if (
+                snapshot.get("viewType") == "Text"
+                or snapshot.get("viewType") in MEDIA_VIEW_TYPES
+            ):
                 download = snapshot.get("downloadState")
                 if download == "Undecipherable":
                     # Native content is terminally unreadable; do not block
@@ -387,13 +482,14 @@ class ChatmailAdapter(AdapterContract):
                 self._download_requests.pop((conversation, message_id), None)
             event = codec.decode(snapshot, timestamp=ctx.clock())
             if event is not None:
+                event, attachment = await self._resolve_attachment(snapshot, event)
                 try:
                     provenance: IngressProvenance = (
                         "recovered"
                         if message_id <= self._recovery_heads[conversation]
                         else "live"
                     )
-                    await self.admit_inbound(event, provenance)
+                    await self.admit_inbound(event, provenance, attachment=attachment)
                 except Exception:
                     self._failed_ingress += 1
                     raise

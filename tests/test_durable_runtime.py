@@ -1,11 +1,17 @@
-import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from conftest import NativeSession, attempt, rendered, snapshot, wait_until
+from conftest import (
+    ManualIngressAdapter,
+    NativeSession,
+    attempt,
+    rendered,
+    snapshot,
+    wait_until,
+)
 from medre.core.contracts.adapter import AdapterPermanentError, AdapterSendError
 from medre.core.contracts.delivery import (
     DeferredHandoffCompleted,
@@ -15,13 +21,6 @@ from medre.core.contracts.delivery import (
 from medre.adapters.chatmail.adapter import ChatmailAdapter
 from medre.adapters.chatmail.session import RpcCallError, SessionError
 from medre.adapters.chatmail.state import Journal, PendingLimitError, ProfileLease
-
-
-class ManualIngressAdapter(ChatmailAdapter):
-    """Drive ingress steps explicitly without a concurrent background scan."""
-
-    async def _run(self):
-        await asyncio.Event().wait()
 
 
 def test_profile_lease_excludes_other_commands_and_releases_on_close(config):

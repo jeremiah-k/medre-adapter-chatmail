@@ -8,6 +8,14 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
+import msgspec
+from medre.core.events.attachments import (
+    ATTACHMENT_PAYLOAD_KEY,
+    AttachmentDescriptor,
+    AttachmentDescriptorError,
+    attachment_descriptor_from_event_payload,
+    declared_descriptor_from_event_payload,
+)
 from medre.core.events.canonical import CanonicalEvent, EventRelation, NativeRef
 from medre.core.events.metadata import EventMetadata, NativeMetadata, TransportMetadata
 
@@ -36,6 +44,67 @@ def contact_address(value: object) -> str | None:
 def native_seconds(value: object) -> int | None:
     """Accept a positive native unix-seconds timestamp; omit anything else."""
     return value if type(value) is int and value > 0 else None
+
+
+#: Media view types the pinned 2.72.0 snapshots report for downloaded files,
+#: mapped to the transport-neutral attachment kinds.
+MEDIA_VIEW_TYPES: dict[str, str] = {
+    "Image": "image",
+    "Gif": "image",
+    "Sticker": "image",
+    "Audio": "audio",
+    "Voice": "audio",
+    "Video": "video",
+    "File": "file",
+}
+
+
+def media_descriptor(
+    snapshot: Mapping[str, Any], kind: str
+) -> AttachmentDescriptor | None:
+    """Declared attachment facts from one downloaded media snapshot.
+
+    ``None`` marks a native shape that cannot yield usable content, such as
+    a Done media message without its blob path or byte size.
+    """
+    path = snapshot.get("file")
+    file_bytes = snapshot.get("fileBytes")
+    if (
+        not isinstance(path, str)
+        or not path
+        or type(file_bytes) is not int
+        or file_bytes < 0
+    ):
+        return None
+    filename = snapshot.get("fileName")
+    mime = snapshot.get("fileMime")
+    width = snapshot.get("dimensionsWidth")
+    height = snapshot.get("dimensionsHeight")
+    duration = snapshot.get("duration")
+    return AttachmentDescriptor(
+        kind=kind,
+        filename=filename if isinstance(filename, str) and filename else None,
+        mime_type=mime if isinstance(mime, str) and mime else None,
+        size_bytes=file_bytes,
+        width=width if type(width) is int and width >= 0 else None,
+        height=height if type(height) is int and height >= 0 else None,
+        duration_ms=duration if type(duration) is int and duration >= 0 else None,
+    )
+
+
+def attachment_unavailable(event: CanonicalEvent, reason: str) -> CanonicalEvent:
+    """Resolve one decoded media event to an explicit unavailable fact."""
+    try:
+        descriptor = declared_descriptor_from_event_payload(event.payload)
+    except AttachmentDescriptorError:
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+    if descriptor is None:
+        raise ValueError("Chatmail media events always carry an attachment descriptor")
+    payload = {
+        **event.payload,
+        ATTACHMENT_PAYLOAD_KEY: descriptor.with_unavailable(reason).to_payload(),
+    }
+    return msgspec.structs.replace(event, payload=payload)
 
 
 MAX_QUOTED_EXCERPT_BYTES = 256
@@ -134,6 +203,8 @@ class ChatmailCodec:
         sender_id = snapshot.get("fromId")
         text = snapshot.get("text")
         sender = snapshot.get("sender")
+        view_type = snapshot.get("viewType")
+        kind = MEDIA_VIEW_TYPES.get(view_type) if type(view_type) is str else None
         if (
             type(message_id) is not int
             or message_id <= 9
@@ -143,13 +214,14 @@ class ChatmailCodec:
             or sender_id <= 9
             or snapshot.get("state") not in {10, 13, 16}
             or snapshot.get("downloadState") != "Done"
-            or snapshot.get("viewType") != "Text"
+            or (view_type != "Text" and kind is None)
             or snapshot.get("isInfo") is not False
             or snapshot.get("isEdited") is not False
             or not isinstance(sender, Mapping)
             or sender.get("isBlocked") is not False
+            or not isinstance(text, str)
             or not plain_text(text)
-            or not text.strip()
+            or (kind is None and not text.strip())
             or len(text.encode("utf-8")) > self.config.max_text_bytes
         ):
             return None
@@ -220,9 +292,20 @@ class ChatmailCodec:
         # Explicitly opted-in public projection for core's transport-neutral
         # bridge context; arbitrary native data never crosses the boundary.
         native["public_facts"] = {"encrypted_and_signed": encrypted_and_signed}
+        payload: dict[str, Any] = {"body": text}
+        if kind is not None:
+            declared = media_descriptor(snapshot, kind)
+            if declared is None:
+                # A Done media message without usable content facts is
+                # recorded honestly instead of being silently skipped.
+                payload[ATTACHMENT_PAYLOAD_KEY] = AttachmentDescriptor(
+                    kind=kind, unavailable_reason="malformed_source"
+                ).to_payload()
+            else:
+                payload[ATTACHMENT_PAYLOAD_KEY] = declared.to_declared_payload()
         return CanonicalEvent(
             event_id="chatmail:" + hashlib.sha256(identity.encode()).hexdigest(),
-            event_kind="message.created",
+            event_kind="message.created" if kind is None else "message.file",
             schema_version=1,
             timestamp=timestamp,
             source_adapter=self.config.adapter_id,
@@ -231,7 +314,7 @@ class ChatmailCodec:
             parent_event_id=None,
             lineage=(),
             relations=relations,
-            payload={"body": text},
+            payload=payload,
             source_native_ref=NativeRef(self.config.adapter_id, channel, reference),
             metadata=EventMetadata(
                 transport=TransportMetadata(protocol="chatmail", substrate="ip"),
