@@ -378,7 +378,7 @@ class ChatmailAdapter(AdapterContract):
             return event, None
         seam = self.ctx.attachments if self.ctx is not None else None
         if seam is None:
-            return attachment_unavailable(event, "not_retained"), None
+            return attachment_unavailable(event, "policy_disabled"), None
         if not seam.policy.enabled:
             return attachment_unavailable(event, "policy_disabled"), None
         cap = seam.policy.max_attachment_bytes

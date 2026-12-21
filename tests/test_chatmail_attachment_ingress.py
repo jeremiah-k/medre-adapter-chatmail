@@ -148,14 +148,16 @@ async def test_disabled_policy_admits_policy_disabled_descriptor(
     assert ctx.admit_inbound.call_args.kwargs["attachment"] is None
 
 
-async def test_missing_seam_admits_not_retained_descriptor(config, context, media_blob):
+async def test_missing_seam_admits_policy_disabled_descriptor(
+    config, context, media_blob
+):
     ctx, _ = context
     ctx.attachments = None
     session = NativeSession(config)
     media = media_snapshot(21, file=str(media_blob))
     await scan_media(config, ctx, session, media)
     descriptor = descriptor_of(ctx.admit_inbound.call_args.args[0])
-    assert descriptor.unavailable_reason == "not_retained"
+    assert descriptor.unavailable_reason == "policy_disabled"
     assert ctx.admit_inbound.call_args.kwargs["attachment"] is None
 
 
