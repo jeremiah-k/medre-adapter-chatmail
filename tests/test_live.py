@@ -401,9 +401,12 @@ async def test_live_media_roundtrip_pins_blob_refusal_contract(tmp_path):
                 ):
                     break
         media = next(
-            attachment
-            for admitted_event, _, attachment in admitted
-            if admitted_event is event
+            (
+                attachment
+                for admitted_event, _, attachment in admitted
+                if admitted_event is event
+            ),
+            None,
         )
         assert media is not None and media.data == MEDIA_BYTES
         declared = declared_descriptor_from_event_payload(event.payload)
