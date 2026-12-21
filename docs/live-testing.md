@@ -89,9 +89,10 @@ The second case runs on the same profiles and fixture and carries a small PNG
 in both directions. Inbound, the adapter admits the image through the runtime
 attachment seam with verified bytes, and the profile's native `dc.db-blobs`
 store gains exactly those bytes. Outbound, the renderer derives a native media
-reply from the retained content, the adapter stages those bytes into its
-durable queue and hands them to native `send_msg`, and the peer's own download
-returns byte-identical content. Byte identity is the observation standard;
+reply from the retained content, the adapter's deferred delivery accepts it
+and the completion feedback confirms the native handoff, and the peer's own
+download returns byte-identical content. Byte identity is the observation
+standard;
 queue acceptance and relay acceptance never substitute for it.
 
 The media case requires a single-account bot profile matching the fixture's
