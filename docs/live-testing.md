@@ -48,10 +48,12 @@ native processes and profile leases are released during teardown.
 
 ## Native reply qualification
 
-The same two-profile test sends an attributed native reply after reconnect and
-restart. The peer's own snapshot must retain the original peer-side message ID
-and chat ID in its quote, the exact sender/origin body prefix, and the native
-sender override. SMTP feedback alone does not qualify native quote presentation.
+The two-profile test sends an attributed native reply after reconnect and
+restart. It sets `relay_prefix` to `[{origin_label}] {sender}: ` because the
+same-transport default names only the sender in the body. The peer's own
+snapshot must retain the original peer-side message ID and chat ID in its
+quote, the exact prefixed body, and the separate native sender override.
+SMTP feedback alone does not qualify native quote presentation.
 
 The SDK quote API test checks the pinned client's draft shape without delivering
 a message. Passing it or the deterministic journal tests does not replace the

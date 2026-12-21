@@ -29,7 +29,7 @@ async def relayed_body(config, ctx):
 
 
 async def test_default_relay_prefix_reaches_outbound_body(config):
-    """The composed default tags the origin and names the sender."""
+    """The same-transport default names the sender without repeating the origin."""
     config = replace(config, relay_prefix=ChatmailConfig("probe").relay_prefix)
     body, outbound = await relayed_body(config, direct_context(origin="Mesh"))
     assert outbound == "Alice: " + body
