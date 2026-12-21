@@ -82,6 +82,12 @@ _NATIVE_TERMINAL_STATES = {24: "native_failed", 26: "smtp_accepted", 28: "read"}
 #: Sentinel returned when a native blob file cannot be read at all.
 _MISSING_BLOB = object()
 
+#: Paced native-download attempts one stuck item gets before the item turns
+#: terminal: its media admits descriptor-only as ``content_missing`` and the
+#: conversation cursor advances past it. Both paced retries and outright
+#: rejected requests consume the budget.
+DOWNLOAD_ATTEMPT_BUDGET = 3
+
 
 def validate_payload(
     result: RenderingResult, config: ChatmailConfig
@@ -229,6 +235,10 @@ class ChatmailAdapter(AdapterContract):
         self._failed_ingress = 0
         self._reconnects = 0
         self._download_requests: dict[tuple[int, int], float] = {}
+        # Attempt counts survive session replacement: the native Failure
+        # history of a pending item is real. Entries clear when the item
+        # completes or turns terminal.
+        self._download_failures: dict[tuple[int, int], int] = {}
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -470,6 +480,12 @@ class ChatmailAdapter(AdapterContract):
         if first_error is not None:
             raise first_error
 
+    def _provenance(self, conversation: int, message_id: int) -> IngressProvenance:
+        """Classify one inbound ID against its conversation's recovery head."""
+        return (
+            "recovered" if message_id <= self._recovery_heads[conversation] else "live"
+        )
+
     async def _scan_chat(self, conversation: int) -> None:
         session = self.session
         codec = self.codec
@@ -501,6 +517,7 @@ class ChatmailAdapter(AdapterContract):
                     # Native content is terminally unreadable; do not block
                     # newer items forever waiting for an impossible download.
                     self._download_requests.pop((conversation, message_id), None)
+                    self._download_failures.pop((conversation, message_id), None)
                     await self._checkpoint(conversation, message_id)
                     continue
                 if download != "Done":
@@ -516,8 +533,53 @@ class ChatmailAdapter(AdapterContract):
                             and now >= self._download_requests[key]
                         )
                     ):
+                        if (
+                            self._download_failures.get(key, 0)
+                            >= DOWNLOAD_ATTEMPT_BUDGET
+                        ):
+                            # The paced retry budget is exhausted: the native
+                            # download never completes, whether every attempt
+                            # failed on its own or native refused the request
+                            # outright. A media item admits descriptor-only
+                            # with the honest content_missing fact; a text
+                            # item advances without admission rather than
+                            # fabricate partial content. Either way the
+                            # cursor no longer waits on it.
+                            self._download_requests.pop(key, None)
+                            event = codec.decode(
+                                snapshot,
+                                timestamp=ctx.clock(),
+                                exhausted_reason="content_missing",
+                            )
+                            if event is not None:
+                                provenance = self._provenance(conversation, message_id)
+                                await self.admit_inbound(
+                                    event, provenance, attachment=None
+                                )
+                            else:
+                                # No admission recorded this drop: without its
+                                # content, a text item has no admissible facts.
+                                # Keep the identity; never content or paths.
+                                ctx.logger.warning(
+                                    "chatmail download budget exhausted; message "
+                                    "%s in chat %s was skipped without admission",
+                                    message_id,
+                                    conversation,
+                                )
+                            await self._checkpoint(conversation, message_id)
+                            # The budget clears only once the terminal
+                            # checkpoint is durable: a persistence retry can
+                            # then repeat admission with the same canonical
+                            # identity without restarting native downloads.
+                            self._download_failures.pop(key, None)
+                            await asyncio.sleep(0)
+                            continue
                         # Retry failed native downloads without a wakeup-driven
                         # busy loop. InProgress remains owned by native core.
+                        if download == "Failure":
+                            self._download_failures[key] = (
+                                self._download_failures.get(key, 0) + 1
+                            )
                         self._download_requests[key] = (
                             now + self.config.poll_interval_seconds
                         )
@@ -528,23 +590,29 @@ class ChatmailAdapter(AdapterContract):
                                 message_id,
                             )
                         except RpcCallError:
-                            # No request is in flight. The scan error makes the
-                            # runtime wait one polling interval before retrying.
+                            # Native can refuse the request without starting a
+                            # download or changing the snapshot state, so the
+                            # rejection must consume budget itself: otherwise
+                            # a persistently rejected item re-requests on
+                            # every poll and blocks newer messages in its
+                            # chat forever. No request is in flight; the scan
+                            # error makes the runtime wait one polling
+                            # interval before retrying.
+                            self._download_failures[key] = (
+                                self._download_failures.get(key, 0) + 1
+                            )
                             self._download_requests.pop(key, None)
                             raise RuntimeError(
                                 "Chatmail download was rejected"
                             ) from None
                     break
                 self._download_requests.pop((conversation, message_id), None)
+                self._download_failures.pop((conversation, message_id), None)
             event = codec.decode(snapshot, timestamp=ctx.clock())
             if event is not None:
                 event, attachment = await self._resolve_attachment(snapshot, event)
                 try:
-                    provenance: IngressProvenance = (
-                        "recovered"
-                        if message_id <= self._recovery_heads[conversation]
-                        else "live"
-                    )
+                    provenance = self._provenance(conversation, message_id)
                     await self.admit_inbound(event, provenance, attachment=attachment)
                 except Exception:
                     self._failed_ingress += 1

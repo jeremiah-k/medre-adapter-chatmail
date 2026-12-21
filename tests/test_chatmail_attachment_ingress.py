@@ -16,7 +16,9 @@ from medre.core.events.attachments import (
     declared_descriptor_from_event_payload,
 )
 
+from medre.adapters.chatmail.adapter import DOWNLOAD_ATTEMPT_BUDGET, ChatmailAdapter
 from medre.adapters.chatmail.codec import MEDIA_VIEW_TYPES
+from medre.adapters.chatmail.session import RpcCallError
 
 
 def started(config, ctx, session):
@@ -162,16 +164,24 @@ async def test_missing_seam_admits_policy_disabled_descriptor(
 
 
 async def test_declared_oversize_is_refused_without_reading(
-    config, context, media_blob
+    config, context, media_blob, monkeypatch
 ):
     ctx, _ = context
     ctx.attachments = make_seam(max_attachment_bytes=8)
     session = NativeSession(config)
     media = media_snapshot(21, file=str(media_blob), fileBytes=999_999)
+    reads: list[object] = []
+
+    def spy_read(self, path, cap):
+        reads.append(path)
+        return None
+
+    monkeypatch.setattr(ChatmailAdapter, "_read_attachment_bytes", spy_read)
     await scan_media(config, ctx, session, media)
     descriptor = descriptor_of(ctx.admit_inbound.call_args.args[0])
     assert descriptor.unavailable_reason == "oversized"
     assert ctx.admit_inbound.call_args.kwargs["attachment"] is None
+    assert not reads
 
 
 async def test_lying_declared_size_is_caught_by_the_bounded_read(
@@ -234,6 +244,210 @@ async def test_media_download_gate_requests_full_message(config, context, media_
         assert ("download_full_message", (1, 21)) in session.calls
         assert not ctx.admit_inbound.called
         assert adapter._cursors[10] < 21
+    finally:
+        await adapter.stop()
+
+
+async def test_rejected_available_download_consumes_the_budget(
+    config, context, media_blob, monkeypatch
+):
+    """Native rejecting an Available item must exhaust the budget too."""
+    import medre.adapters.chatmail.adapter as boundary
+
+    clock = [100.0]
+    monkeypatch.setattr(boundary, "monotonic", lambda: clock[0])
+    ctx, _ = context
+    ctx.attachments = make_seam()
+    session = NativeSession(config)
+    real_call = session.call
+
+    async def rejecting_call(name, *args):
+        if name == "download_full_message":
+            session.calls.append((name, args))
+            raise RpcCallError("Chatmail download was rejected by native")
+        return await real_call(name, *args)
+
+    monkeypatch.setattr(session, "call", rejecting_call)
+    adapter = started(config, ctx, session)
+    await adapter.start(ctx)
+    try:
+        session.messages[21] = media_snapshot(21, file=None, downloadState="Available")
+        for _ in range(3):
+            with pytest.raises(RuntimeError):
+                await adapter._scan_chat(10)
+            clock[0] += config.poll_interval_seconds
+            assert not ctx.admit_inbound.called
+            assert adapter._cursors[10] < 21
+        await adapter._scan_chat(10)
+        call = ctx.admit_inbound.call_args
+        descriptor = descriptor_of(call.args[0])
+        assert descriptor.unavailable_reason == "content_missing"
+        assert descriptor.kind == "image"
+        assert call.kwargs["attachment"] is None
+        assert adapter._cursors[10] == 21
+        requests = [c for c in session.calls if c[0] == "download_full_message"]
+        assert requests == [("download_full_message", (1, 21))] * 3
+    finally:
+        await adapter.stop()
+
+
+async def test_failed_terminal_admission_keeps_the_exhausted_budget(
+    config, context, media_blob, monkeypatch
+):
+    """A persistence retry repeats admission without restarting downloads."""
+    import medre.adapters.chatmail.adapter as boundary
+
+    clock = [100.0]
+    monkeypatch.setattr(boundary, "monotonic", lambda: clock[0])
+    ctx, _ = context
+    ctx.attachments = make_seam()
+    session = NativeSession(config)
+    adapter = started(config, ctx, session)
+    await adapter.start(ctx)
+    try:
+        session.messages[21] = media_snapshot(21, file=None, downloadState="Failure")
+        for _ in range(3):
+            await adapter._scan_chat(10)
+            clock[0] += config.poll_interval_seconds
+        ctx.admit_inbound.side_effect = RuntimeError("journal unavailable")
+        with pytest.raises(RuntimeError):
+            await adapter._scan_chat(10)
+        assert adapter._download_failures[(10, 21)] >= DOWNLOAD_ATTEMPT_BUDGET
+        ctx.admit_inbound.side_effect = None
+        clock[0] += config.poll_interval_seconds
+        await adapter._scan_chat(10)
+        requests = [c for c in session.calls if c[0] == "download_full_message"]
+        assert requests == [("download_full_message", (1, 21))] * 3
+        assert adapter._cursors[10] == 21
+        assert (10, 21) not in adapter._download_failures
+    finally:
+        await adapter.stop()
+
+
+async def test_failed_download_budget_admits_content_missing_and_advances(
+    config, context, media_blob, monkeypatch
+):
+    """Three paced native retries, then the media admits descriptor-only."""
+    import medre.adapters.chatmail.adapter as boundary
+
+    clock = [100.0]
+    monkeypatch.setattr(boundary, "monotonic", lambda: clock[0])
+    ctx, _ = context
+    ctx.attachments = make_seam()
+    session = NativeSession(config)
+    adapter = started(config, ctx, session)
+    await adapter.start(ctx)
+    try:
+        session.messages[21] = media_snapshot(21, file=None, downloadState="Failure")
+        for _ in range(3):
+            await adapter._scan_chat(10)
+            clock[0] += config.poll_interval_seconds
+            assert not ctx.admit_inbound.called
+            assert adapter._cursors[10] < 21
+        await adapter._scan_chat(10)
+        call = ctx.admit_inbound.call_args
+        descriptor = descriptor_of(call.args[0])
+        assert descriptor.unavailable_reason == "content_missing"
+        assert descriptor.kind == "image"
+        assert descriptor.size_bytes == 3
+        assert call.kwargs["attachment"] is None
+        assert adapter._cursors[10] == 21
+        requests = [c for c in session.calls if c[0] == "download_full_message"]
+        assert requests == [("download_full_message", (1, 21))] * 3
+    finally:
+        await adapter.stop()
+
+
+async def test_exhausted_placeholder_download_admits_content_missing(
+    config, context, monkeypatch
+):
+    """A pinned Text pre-message placeholder admits the announced file facts.
+
+    Core 2.72.0 stores attachment pre-messages with ``Viewtype::Text`` and
+    ``DownloadState::Available`` (receive_imf.rs), while the RPC snapshot
+    keeps the announced name and size (message.rs). Terminal admission
+    must resolve it descriptor-only instead of advancing as text.
+    """
+    import medre.adapters.chatmail.adapter as boundary
+
+    clock = [100.0]
+    monkeypatch.setattr(boundary, "monotonic", lambda: clock[0])
+    ctx, _ = context
+    ctx.attachments = make_seam()
+    session = NativeSession(config)
+    adapter = started(config, ctx, session)
+    await adapter.start(ctx)
+    try:
+        session.messages[21] = snapshot(
+            21,
+            downloadState="Failure",
+            fileName="report.bin",
+            fileBytes=1_000_000,
+            text="",
+        )
+        for _ in range(4):
+            await adapter._scan_chat(10)
+            clock[0] += config.poll_interval_seconds
+        call = ctx.admit_inbound.call_args
+        event = call.args[0]
+        assert event.event_kind == "message.file"
+        descriptor = descriptor_of(event)
+        assert descriptor.kind == "file"
+        assert descriptor.unavailable_reason == "content_missing"
+        assert descriptor.filename == "report.bin"
+        assert descriptor.size_bytes == 1_000_000
+        assert call.kwargs["attachment"] is None
+        assert adapter._cursors[10] == 21
+    finally:
+        await adapter.stop()
+
+
+async def test_evidenceless_text_placeholder_advances_without_admission(
+    config, context, monkeypatch
+):
+    """Without native file evidence, Text is never proof the item is text.
+
+    A pre-message whose metadata header was unusable carries no file facts;
+    the item still advances without a fabricated admission.
+    """
+    import medre.adapters.chatmail.adapter as boundary
+
+    clock = [100.0]
+    monkeypatch.setattr(boundary, "monotonic", lambda: clock[0])
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = started(config, ctx, session)
+    await adapter.start(ctx)
+    try:
+        session.messages[21] = snapshot(21, downloadState="Failure", text="")
+        for _ in range(4):
+            await adapter._scan_chat(10)
+            clock[0] += config.poll_interval_seconds
+        assert not ctx.admit_inbound.called
+        assert adapter._cursors[10] == 21
+    finally:
+        await adapter.stop()
+
+
+async def test_exhausted_text_download_advances_without_admission(
+    config, context, monkeypatch
+):
+    """A text download past its budget advances like Undecipherable media."""
+    import medre.adapters.chatmail.adapter as boundary
+
+    clock = [100.0]
+    monkeypatch.setattr(boundary, "monotonic", lambda: clock[0])
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = started(config, ctx, session)
+    await adapter.start(ctx)
+    try:
+        session.messages[21] = snapshot(21, downloadState="Failure")
+        for _ in range(4):
+            await adapter._scan_chat(10)
+            clock[0] += config.poll_interval_seconds
+        assert not ctx.admit_inbound.called
+        assert adapter._cursors[10] == 21
     finally:
         await adapter.stop()
 
