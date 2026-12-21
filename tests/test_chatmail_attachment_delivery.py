@@ -235,7 +235,7 @@ async def test_deliver_stages_retained_bytes_through_the_seam(config, context):
         await adapter.stop()
 
 
-async def test_deliver_releases_the_transfer_permit(config, context):
+async def test_deliver_releases_the_transfer_permit(config, context, monkeypatch):
     ctx, _ = context
     content = StubContent({("event", FILE_REF): PHOTO_BYTES})
     seam = make_seam(content=content)
@@ -243,9 +243,36 @@ async def test_deliver_releases_the_transfer_permit(config, context):
     session = NativeSession(config)
     adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
     await adapter.start(ctx)
+    provenance = attempt()
     try:
-        await adapter.deliver(rendered_file_result(attempt()))
+        await adapter.deliver(rendered_file_result(provenance))
         # The single permit must be free again for the next transfer.
+        async with seam.permits.acquire():
+            pass
+
+        # Repeat delivery compares the already-journaled blob row: that
+        # comparison materializes the stored bytes again, so it must run
+        # under the transfer permit like any other blob read.
+        enqueue_started = threading.Event()
+        release_enqueue = threading.Event()
+        original_enqueue = adapter.journal.enqueue
+
+        def spied_enqueue(*args, **kwargs):
+            original_enqueue(*args, **kwargs)
+            enqueue_started.set()
+            release_enqueue.wait(5.0)
+
+        monkeypatch.setattr(adapter.journal, "enqueue", spied_enqueue)
+        delivery = asyncio.ensure_future(
+            adapter.deliver(rendered_file_result(provenance))
+        )
+        assert await asyncio.to_thread(enqueue_started.wait, 5.0)
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        release_enqueue.set()
+        await delivery
+        # The gate released once the comparison returned.
         async with seam.permits.acquire():
             pass
     finally:

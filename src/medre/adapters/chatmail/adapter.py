@@ -761,6 +761,29 @@ class ChatmailAdapter(AdapterContract):
         attachment = None
         if descriptor is not None:
             attachment = await self._stage_attachment(result, descriptor)
+        permit_cm: contextlib.AbstractAsyncContextManager[None] | None = None
+        held = False
+        if attachment is not None:
+            seam = self.ctx.attachments
+            if seam is None:
+                raise AdapterSendError(
+                    "Chatmail attachment transfer seam is unavailable",
+                    retry_after_seconds=self.config.poll_interval_seconds,
+                )
+            # The enqueue materializes the journaled blob again: a repeat
+            # delivery compares the full stored bytes against the queued
+            # row, so it re-enters the same runtime-wide concurrency gate
+            # the staging load used. No deadline applies to the local
+            # journal write.
+            permit_cm = seam.permits.acquire()
+            try:
+                await permit_cm.__aenter__()
+            except AttachmentTransferPermitTimeoutError:
+                raise AdapterSendError(
+                    "Chatmail attachment transfer permit is unavailable",
+                    retry_after_seconds=self.config.poll_interval_seconds,
+                ) from None
+            held = True
         try:
             await asyncio.to_thread(
                 self.journal.enqueue,
@@ -778,6 +801,9 @@ class ChatmailAdapter(AdapterContract):
                 "Chatmail durable queue is full",
                 retry_after_seconds=self.config.poll_interval_seconds,
             ) from None
+        finally:
+            if permit_cm is not None and held:
+                await permit_cm.__aexit__(None, None, None)
         if self.session is not None:
             self.session.wake.set()
         return AdapterHandoffResult(
