@@ -1065,6 +1065,17 @@ class ChatmailAdapter(AdapterContract):
                                 row["chat"],
                                 message,
                             )
+                            # Persist the completed send before the cleanup
+                            # awaits: a cancellation during cleanup must not
+                            # bury a finished submission as uncertain.
+                            if type(message_id) is not int or message_id <= 9:
+                                raise SessionError(
+                                    "Chatmail returned an invalid queued message ID"
+                                )
+                            await asyncio.to_thread(
+                                journal.update, row["identity"], "pending", message_id
+                            )
+                            row["status"], row["native"] = "pending", message_id
                         except RpcCallError:
                             session.wake.set()
                             continue
@@ -1090,14 +1101,6 @@ class ChatmailAdapter(AdapterContract):
                                 # blob store before the RPC returns; any earlier
                                 # failure must not leave plaintext bytes behind.
                                 await asyncio.to_thread(_discard_file, staged)
-                        if type(message_id) is not int or message_id <= 9:
-                            raise SessionError(
-                                "Chatmail returned an invalid queued message ID"
-                            )
-                        await asyncio.to_thread(
-                            journal.update, row["identity"], "pending", message_id
-                        )
-                        row["status"], row["native"] = "pending", message_id
             if row["status"] == "pending":
                 try:
                     snapshot = await session.call(

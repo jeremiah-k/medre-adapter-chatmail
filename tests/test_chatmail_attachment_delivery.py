@@ -456,6 +456,50 @@ async def test_flush_cancel_still_discards_the_eventual_staging_file(
         await adapter.stop()
 
 
+async def test_flush_cancel_keeps_a_completed_send_pending(
+    config, context, monkeypatch
+):
+    """A cancellation after send_msg returns must not bury a completed send."""
+    import medre.adapters.chatmail.adapter as boundary
+
+    ctx, _ = context
+    content = StubContent({("event", FILE_REF): PHOTO_BYTES})
+    ctx.attachments = make_seam(content=content)
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(rendered_file_result(attempt()))
+
+        discard_started = threading.Event()
+        release_discard = threading.Event()
+        original_discard = boundary._discard_file
+
+        def slow_discard(path):
+            discard_started.set()
+            release_discard.wait(5.0)
+            original_discard(path)
+
+        monkeypatch.setattr(boundary, "_discard_file", slow_discard)
+        flush = asyncio.ensure_future(adapter._flush())
+        assert await asyncio.to_thread(discard_started.wait, 5.0)
+        flush.cancel()
+        # The discard worker still removes the file once released; the
+        # completed send must already be persisted before that cleanup.
+        release_discard.set()
+        with pytest.raises(asyncio.CancelledError):
+            await flush
+        row = adapter.journal.rows()[0]
+        assert row["status"] == "pending"
+        assert row["native"] in session.messages
+        # Reopening the queue must not mark the completed send uncertain.
+        ctx.report_delivery_feedback.reset_mock()
+        await adapter._flush()
+        assert not ctx.report_delivery_feedback.called
+    finally:
+        await adapter.stop()
+
+
 async def test_flush_reads_journaled_bytes_under_the_transfer_permit(config, context):
     """The full-blob journal read re-enters the runtime concurrency gate."""
     ctx, _ = context
