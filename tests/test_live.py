@@ -498,12 +498,16 @@ async def test_live_media_roundtrip_pins_blob_refusal_contract(tmp_path):
                         and snapshot.get("text") == rendered_text
                     ):
                         continue
-                    if snapshot.get("downloadState") != "Done":
-                        await peer.call(
-                            "download_full_message",
-                            peer_config.account_id,
-                            message_id,
-                        )
+                    state = snapshot.get("downloadState")
+                    if state != "Done":
+                        # Native owns InProgress transfers; a request fires
+                        # only before pickup or after a failed attempt.
+                        if state in {"Available", "Failure"}:
+                            await peer.call(
+                                "download_full_message",
+                                peer_config.account_id,
+                                message_id,
+                            )
                         continue
                     peer_file = snapshot.get("file")
                     if peer_file:
