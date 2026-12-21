@@ -20,6 +20,7 @@ from medre.core.events.attachments import (
     attachment_descriptor_from_event_payload,
 )
 from medre.core.events.canonical import CanonicalEvent, EventMetadata
+from medre.core.ingress import AttachmentTransferPermitTimeoutError
 from medre.core.rendering.renderer import RenderingContext
 
 from medre.adapters.chatmail.adapter import validate_payload
@@ -46,6 +47,23 @@ class RecordingSession(NativeSession):
             assert draft["filename"] == "photo.jpg"
             assert draft["viewtype"] == "Image"
         return await super().call(name, *args)
+
+
+class StalledContent:
+    """Retained content whose load blocks in a worker past any deadline."""
+
+    def __init__(self, inner, started, release):
+        self.inner = inner
+        self.started = started
+        self.release = release
+
+    async def load_for_event(self, event_id, content_ref):
+        await asyncio.to_thread(self._stall)
+        return await self.inner.load_for_event(event_id, content_ref)
+
+    def _stall(self):
+        self.started.set()
+        self.release.wait(5.0)
 
 
 def file_event(event_id="event", **payload_updates):
@@ -285,6 +303,87 @@ async def test_deliver_maps_permit_exhaustion_to_transient_error(config, context
             with pytest.raises(AdapterSendError) as excinfo:
                 await adapter.deliver(rendered_file_result(attempt()))
             assert excinfo.value.transient
+    finally:
+        await adapter.stop()
+
+
+async def test_stage_deadline_keeps_the_permit_until_the_load_stops(config, context):
+    """A stalled retained load past the deadline still counts against the cap."""
+    ctx, _ = context
+    started = threading.Event()
+    release = threading.Event()
+    content = StalledContent(
+        StubContent({("event", FILE_REF): PHOTO_BYTES}), started, release
+    )
+    seam = make_seam(timeout=0.05, content=content)
+    ctx.attachments = seam
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        start = time.monotonic()
+        with pytest.raises(AdapterSendError, match="deadline"):
+            await adapter.deliver(rendered_file_result(attempt()))
+        # The configured deadline surfaces well below the simulated
+        # one-second load; the load itself is still draining in its worker.
+        assert time.monotonic() - start < 1.0
+        assert await asyncio.to_thread(started.wait, 5.0)
+        # The permit stays held while the load runs: no replacement
+        # transfer can start in its place.
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                async with seam.permits.acquire():
+                    break
+            except AttachmentTransferPermitTimeoutError:
+                # A permit that never returns is a leak the loop must
+                # report, not spin on forever.
+                assert (
+                    time.monotonic() < deadline
+                ), "the reaper never released the transfer permit"
+                await asyncio.sleep(0.05)
+    finally:
+        await adapter.stop()
+
+
+async def test_stage_cancellation_keeps_the_load_permit(config, context):
+    """A cancelled staging wait hands the permit to the reaper like a deadline."""
+    ctx, _ = context
+    started = threading.Event()
+    release = threading.Event()
+    content = StalledContent(
+        StubContent({("event", FILE_REF): PHOTO_BYTES}), started, release
+    )
+    seam = make_seam(timeout=5.0, content=content)
+    ctx.attachments = seam
+    session = NativeSession(config)
+    adapter = ManualIngressAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        delivery = asyncio.ensure_future(
+            adapter.deliver(rendered_file_result(attempt()))
+        )
+        assert await asyncio.to_thread(started.wait, 5.0)
+        delivery.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await delivery
+        # The shielded load keeps running, and its permit keeps counting.
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                async with seam.permits.acquire():
+                    break
+            except AttachmentTransferPermitTimeoutError:
+                assert time.monotonic() < deadline, "permit leaked after cancel"
+                await asyncio.sleep(0.05)
     finally:
         await adapter.stop()
 

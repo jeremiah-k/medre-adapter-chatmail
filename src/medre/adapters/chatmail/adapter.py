@@ -816,25 +816,47 @@ class ChatmailAdapter(AdapterContract):
             raise AdapterPermanentError(
                 "Chatmail attachment delivery requires a retained content reference"
             )
+        permit_cm = seam.permits.acquire()
+        held = False
         try:
-            async with seam.permits.acquire():
+            try:
+                await permit_cm.__aenter__()
+            except AttachmentTransferPermitTimeoutError:
+                raise AdapterSendError(
+                    "Chatmail attachment transfer permit is unavailable",
+                    retry_after_seconds=self.config.poll_interval_seconds,
+                ) from None
+            held = True
+            read_task = asyncio.ensure_future(
+                seam.content.load_for_event(result.event_id, content_ref)
+            )
+            try:
                 stored = await asyncio.wait_for(
-                    seam.content.load_for_event(result.event_id, content_ref),
+                    asyncio.shield(read_task),
                     seam.policy.transfer_timeout_seconds,
                 )
-        except AttachmentTransferPermitTimeoutError:
-            raise AdapterSendError(
-                "Chatmail attachment transfer permit is unavailable",
-                retry_after_seconds=self.config.poll_interval_seconds,
-            ) from None
-        except TimeoutError:
-            raise AdapterSendError(
-                "Chatmail attachment transfer exceeded the deadline"
-            ) from None
-        except AttachmentContentUnavailableError:
-            raise AdapterPermanentError(
-                "Chatmail attachment content is unavailable"
-            ) from None
+            except TimeoutError:
+                # The deadline cancels the waiter, not the load: hand the
+                # held permit to a reaper that releases it once the actual
+                # load stops, so the cap keeps counting the stalled transfer.
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise AdapterSendError(
+                    "Chatmail attachment transfer exceeded the deadline"
+                ) from None
+            except asyncio.CancelledError:
+                # A shutdown cancellation also leaves the load running:
+                # hand it the permit exactly as on deadline, then propagate.
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise
+            except AttachmentContentUnavailableError:
+                raise AdapterPermanentError(
+                    "Chatmail attachment content is unavailable"
+                ) from None
+        finally:
+            if held:
+                await permit_cm.__aexit__(None, None, None)
         if stored.size_bytes > cap:
             raise AdapterPermanentError(
                 "Chatmail attachment exceeds the configured attachment budget"
