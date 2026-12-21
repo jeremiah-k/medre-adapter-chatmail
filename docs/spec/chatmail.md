@@ -125,12 +125,20 @@ retryable without preventing other chats from progressing or outgoing feedback
 from being flushed. Shutdown stops ingress and retains pending native correlation.
 Diagnostics MUST omit private paths, QR payloads and credentials.
 
-Capabilities advertise text, direct and group conversations, store-and-forward,
-and native replies for validated, same-profile/same-chat text targets, with
-readable fallback for unavailable targets. Threads remain fallback-only. Each
-instance exposes its configured text budget.
-Attachments, native mutations, read receipt forwarding, typing notifications,
-presence, puppeting and bridge-wide encryption are not advertised.
+Capabilities advertise text, attachments, direct and group conversations,
+store-and-forward, and native replies for validated, same-profile/same-chat
+text targets, with readable fallback for unavailable targets. Threads remain
+fallback-only. Each instance exposes its configured text budget.
+Native mutations, read receipt forwarding, typing notifications, presence,
+puppeting and bridge-wide encryption are not advertised.
+
+Media messages admit through the runtime attachment seam: blob bytes are read
+under the transfer permits and policy deadline, size budgets refuse oversized
+content, and bytes that cannot be supplied admit an explicit unavailable
+descriptor instead of skipping the message. Outbound attachment claims render
+only from retained descriptors, and delivery loads their bytes through the same
+seam into the durable queue.
+
 `metadata_fields` stays false: the adapter validates renderer payloads but has
 no native channel that transmits structured metadata fields, and core's
 bridge-context copy of `public_facts` is not a chatmail transport capability.

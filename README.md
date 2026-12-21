@@ -199,10 +199,12 @@ backing up state.
   `encrypted_and_signed`) feeds core's transport-neutral bridge context.
   Confidentiality across the bridge and identity puppeting are not implied.
 
-Attachments, native edits/deletes/reactions, forwarded read receipts, typing
-notifications and puppeting are not advertised. The native core owns SMTP/IMAP,
-cryptography, protocol retries and account storage. MEDRE owns routing and
-lifecycle authority.
+Native edits/deletes/reactions, forwarded read receipts, typing notifications
+and puppeting are not advertised. Media messages carry attachments through the
+runtime attachment seam: inbound blob bytes admit durably under the configured
+transfer budgets, and outbound sends load retained bytes through the same seam.
+The native core owns SMTP/IMAP, cryptography, protocol retries and account
+storage. MEDRE owns routing and lifecycle authority.
 
 See the [adapter contract](docs/spec/chatmail.md) and
 [configuration schema](docs/schemas/config.schema.json).
