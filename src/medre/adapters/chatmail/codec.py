@@ -8,6 +8,14 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
+import msgspec
+from medre.core.events.attachments import (
+    ATTACHMENT_PAYLOAD_KEY,
+    AttachmentDescriptor,
+    AttachmentDescriptorError,
+    attachment_descriptor_from_event_payload,
+    declared_descriptor_from_event_payload,
+)
 from medre.core.events.canonical import CanonicalEvent, EventRelation, NativeRef
 from medre.core.events.metadata import EventMetadata, NativeMetadata, TransportMetadata
 
@@ -36,6 +44,90 @@ def contact_address(value: object) -> str | None:
 def native_seconds(value: object) -> int | None:
     """Accept a positive native unix-seconds timestamp; omit anything else."""
     return value if type(value) is int and value > 0 else None
+
+
+#: Media view types the pinned 2.72.0 snapshots report for downloaded files,
+#: mapped to the transport-neutral attachment kinds.
+MEDIA_VIEW_TYPES: dict[str, str] = {
+    "Image": "image",
+    "Gif": "image",
+    "Sticker": "image",
+    "Audio": "audio",
+    "Voice": "audio",
+    "Video": "video",
+    "File": "file",
+}
+
+
+def _is_media_placeholder(snapshot: Mapping[str, Any]) -> bool:
+    """Native evidence that a ``Text`` snapshot announces an attachment.
+
+    The pinned native core stores pre-messages for deferred attachment
+    downloads with ``Viewtype::Text`` and ``DownloadState::Available``
+    (receive_imf.rs), while the RPC shape still carries the announced
+    file's real name and announced byte size through ``fileName`` and
+    ``fileBytes`` (message.rs ``get_filename`` / ``get_filebytes``).
+    Either file fact therefore distinguishes a media placeholder from a
+    text item using supported native evidence alone; without one, Text is
+    never treated as proof that the pending item is text.
+    """
+    name = snapshot.get("fileName")
+    if isinstance(name, str) and name:
+        return True
+    size = snapshot.get("fileBytes")
+    return type(size) is int and size > 0
+
+
+def media_descriptor(
+    snapshot: Mapping[str, Any], kind: str, *, unavailable: str | None = None
+) -> AttachmentDescriptor | None:
+    """Declared attachment facts from one media snapshot.
+
+    Without *unavailable*, ``None`` marks a native shape that cannot yield
+    usable content, such as a Done media message without its blob path or
+    byte size. With *unavailable*, the declared facts alone resolve to that
+    unavailable fact: a stalled native download never produced a blob, so
+    no blob path or measured size is demanded.
+    """
+    path = snapshot.get("file")
+    file_bytes = snapshot.get("fileBytes")
+    if unavailable is None and (
+        not isinstance(path, str)
+        or not path
+        or type(file_bytes) is not int
+        or file_bytes < 0
+    ):
+        return None
+    filename = snapshot.get("fileName")
+    mime = snapshot.get("fileMime")
+    width = snapshot.get("dimensionsWidth")
+    height = snapshot.get("dimensionsHeight")
+    duration = snapshot.get("duration")
+    return AttachmentDescriptor(
+        kind=kind,
+        filename=filename if isinstance(filename, str) and filename else None,
+        mime_type=mime if isinstance(mime, str) and mime else None,
+        size_bytes=file_bytes if type(file_bytes) is int and file_bytes >= 0 else None,
+        width=width if type(width) is int and width >= 0 else None,
+        height=height if type(height) is int and height >= 0 else None,
+        duration_ms=duration if type(duration) is int and duration >= 0 else None,
+        unavailable_reason=unavailable,
+    )
+
+
+def attachment_unavailable(event: CanonicalEvent, reason: str) -> CanonicalEvent:
+    """Resolve one decoded media event to an explicit unavailable fact."""
+    try:
+        descriptor = declared_descriptor_from_event_payload(event.payload)
+    except AttachmentDescriptorError:
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+    if descriptor is None:
+        raise ValueError("Chatmail media events always carry an attachment descriptor")
+    payload = {
+        **event.payload,
+        ATTACHMENT_PAYLOAD_KEY: descriptor.with_unavailable(reason).to_payload(),
+    }
+    return msgspec.structs.replace(event, payload=payload)
 
 
 MAX_QUOTED_EXCERPT_BYTES = 256
@@ -127,13 +219,40 @@ class ChatmailCodec:
         self.chat_facts: Mapping[int, Mapping[str, Any]] = dict(chat_facts or {})
 
     def decode(
-        self, snapshot: Mapping[str, Any], *, timestamp: datetime
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        timestamp: datetime,
+        exhausted_reason: str | None = None,
     ) -> CanonicalEvent | None:
         message_id = snapshot.get("id")
         conversation = snapshot.get("chatId")
         sender_id = snapshot.get("fromId")
         text = snapshot.get("text")
         sender = snapshot.get("sender")
+        view_type = snapshot.get("viewType")
+        kind = MEDIA_VIEW_TYPES.get(view_type) if type(view_type) is str else None
+        download_state = snapshot.get("downloadState")
+        if (
+            kind is None
+            and exhausted_reason is not None
+            and download_state != "Done"
+            and _is_media_placeholder(snapshot)
+        ):
+            # A Text snapshot with an incomplete download and native file
+            # evidence is a pinned pre-message placeholder for an
+            # attachment, so terminal admission must not advance past it
+            # without the promised unavailable descriptor: the generic
+            # file kind carries the announced declared facts.
+            kind = "file"
+        # A stalled download decodes only through the caller's explicit
+        # terminal reason: the media facts stay declared-never-downloaded
+        # and the descriptor records why the content is absent.
+        exhausted = (
+            exhausted_reason is not None
+            and download_state != "Done"
+            and kind is not None
+        )
         if (
             type(message_id) is not int
             or message_id <= 9
@@ -142,14 +261,15 @@ class ChatmailCodec:
             or type(sender_id) is not int
             or sender_id <= 9
             or snapshot.get("state") not in {10, 13, 16}
-            or snapshot.get("downloadState") != "Done"
-            or snapshot.get("viewType") != "Text"
+            or (download_state != "Done" and not exhausted)
+            or (view_type != "Text" and kind is None)
             or snapshot.get("isInfo") is not False
             or snapshot.get("isEdited") is not False
             or not isinstance(sender, Mapping)
             or sender.get("isBlocked") is not False
+            or not isinstance(text, str)
             or not plain_text(text)
-            or not text.strip()
+            or (kind is None and not text.strip())
             or len(text.encode("utf-8")) > self.config.max_text_bytes
         ):
             return None
@@ -220,9 +340,29 @@ class ChatmailCodec:
         # Explicitly opted-in public projection for core's transport-neutral
         # bridge context; arbitrary native data never crosses the boundary.
         native["public_facts"] = {"encrypted_and_signed": encrypted_and_signed}
+        payload: dict[str, Any] = {"body": text}
+        if kind is not None:
+            declared = media_descriptor(
+                snapshot, kind, unavailable=exhausted_reason if exhausted else None
+            )
+            if declared is None:
+                # A Done media message without usable content facts is
+                # recorded honestly instead of being silently skipped.
+                payload[ATTACHMENT_PAYLOAD_KEY] = AttachmentDescriptor(
+                    kind=kind, unavailable_reason="malformed_source"
+                ).to_payload()
+            else:
+                # A stalled download resolves to the complete unavailable
+                # form; a downloaded snapshot keeps the retention-pending
+                # declared form.
+                payload[ATTACHMENT_PAYLOAD_KEY] = (
+                    declared.to_payload()
+                    if exhausted
+                    else declared.to_declared_payload()
+                )
         return CanonicalEvent(
             event_id="chatmail:" + hashlib.sha256(identity.encode()).hexdigest(),
-            event_kind="message.created",
+            event_kind="message.created" if kind is None else "message.file",
             schema_version=1,
             timestamp=timestamp,
             source_adapter=self.config.adapter_id,
@@ -231,7 +371,7 @@ class ChatmailCodec:
             parent_event_id=None,
             lineage=(),
             relations=relations,
-            payload={"body": text},
+            payload=payload,
             source_native_ref=NativeRef(self.config.adapter_id, channel, reference),
             metadata=EventMetadata(
                 transport=TransportMetadata(protocol="chatmail", substrate="ip"),

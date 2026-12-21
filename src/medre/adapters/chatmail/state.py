@@ -107,6 +107,17 @@ class Journal:
                     self.connection.execute(
                         "ALTER TABLE pending ADD COLUMN fallback_body TEXT"
                     )
+                # The journal owns the bytes until submission or expiry.
+                # Reopening the journal never replays an old queued attempt.
+                for name in ("file_kind", "file_name", "file_mime"):
+                    if name not in columns:
+                        self.connection.execute(
+                            f"ALTER TABLE pending ADD COLUMN {name} TEXT"
+                        )
+                if "file_data" not in columns:
+                    self.connection.execute(
+                        "ALTER TABLE pending ADD COLUMN file_data BLOB"
+                    )
                 # Never replay unsent work using an attempt recovered outside
                 # its dispatch lifetime. Native jobs with a correlated ID are
                 # polled rather than submitted again.
@@ -133,14 +144,22 @@ class Journal:
         sender_override: str | None = None,
         reply_ref: str | None = None,
         fallback_body: str | None = None,
+        attachment: tuple[str | None, str | None, str | None, bytes] | None = None,
     ) -> None:
-        """Bind body, native reply target and attribution to one immutable attempt."""
+        """Bind body, native reply target, attribution and attachment to one immutable attempt."""
         identity = self.identity(provenance)
         encoded = msgspec.json.encode(provenance).decode()
+        file_kind, file_name, file_mime, file_data = attachment or (
+            None,
+            None,
+            None,
+            None,
+        )
         with self.lock, self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             row = self.connection.execute(
-                "SELECT provenance, chat, body, sender_override, reply_ref, fallback_body "
+                "SELECT provenance, chat, body, sender_override, reply_ref, fallback_body, "
+                "file_kind, file_name, file_mime, file_data "
                 "FROM pending WHERE identity=?",
                 (identity,),
             ).fetchone()
@@ -152,6 +171,10 @@ class Journal:
                     sender_override,
                     reply_ref,
                     fallback_body,
+                    file_kind,
+                    file_name,
+                    file_mime,
+                    file_data,
                 ):
                     raise ValueError(
                         "Chatmail attempt payload contradicts its queued identity"
@@ -165,8 +188,8 @@ class Journal:
             self.connection.execute(
                 "INSERT INTO pending "
                 "(identity, provenance, chat, body, status, native, sender_override, "
-                "reply_ref, fallback_body) "
-                "VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?, ?)",
+                "reply_ref, fallback_body, file_kind, file_name, file_mime, file_data) "
+                "VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     identity,
                     encoded,
@@ -175,17 +198,32 @@ class Journal:
                     sender_override,
                     reply_ref,
                     fallback_body,
+                    file_kind,
+                    file_name,
+                    file_mime,
+                    file_data,
                 ),
             )
 
     def rows(self) -> list[dict[str, Any]]:
+        """List retained attempts without materializing staged attachment bytes."""
         with self.lock:
             return [
                 dict(row)
                 for row in self.connection.execute(
-                    "SELECT * FROM pending ORDER BY rowid"
+                    "SELECT identity, provenance, chat, body, status, native, "
+                    "sender_override, reply_ref, fallback_body, "
+                    "file_kind, file_name, file_mime FROM pending ORDER BY rowid"
                 )
             ]
+
+    def file_data(self, identity: str) -> bytes | None:
+        """Return one attempt's staged bytes, fetched only when staging it."""
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT file_data FROM pending WHERE identity=?", (identity,)
+            ).fetchone()
+            return None if row is None else row[0]
 
     def update(self, identity: str, status: str, native: int | None = None) -> None:
         with self.lock, self.connection:

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
+import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -24,11 +27,28 @@ from medre.core.contracts.delivery import (
     DeferredHandoffCompleted,
     DeferredHandoffFailed,
 )
-from medre.core.ingress import IngressProvenance
+from medre.core.events.attachments import (
+    ATTACHMENT_PAYLOAD_KEY,
+    AttachmentDescriptor,
+    AttachmentDescriptorError,
+    declared_descriptor_from_event_payload,
+)
+from medre.core.ingress import (
+    AttachmentContentUnavailableError,
+    AttachmentTransferPermitTimeoutError,
+    InboundAttachmentContent,
+    IngressProvenance,
+)
 from medre.core.rendering.renderer import RenderingResult
 from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
 
-from .codec import ChatmailCodec, chat_facts, native_id
+from .codec import (
+    MEDIA_VIEW_TYPES,
+    ChatmailCodec,
+    attachment_unavailable,
+    chat_facts,
+    native_id,
+)
 from .config import ChatmailConfig, plain_text, sender_name
 from .session import ChatmailSession, RpcCallError, SessionError
 from .startup_info import build_startup_info
@@ -42,7 +62,7 @@ CAPABILITIES = AdapterCapabilities(
     reactions="unsupported",
     edits="unsupported",
     deletes="unsupported",
-    attachments=False,
+    attachments=True,
     metadata_fields=False,
     store_and_forward=True,
     direct_messages=True,
@@ -59,10 +79,25 @@ CAPABILITIES = AdapterCapabilities(
 # them, so a feedback retry never depends on the message still existing.
 _NATIVE_TERMINAL_STATES = {24: "native_failed", 26: "smtp_accepted", 28: "read"}
 
+#: Sentinel returned when a native blob file cannot be read at all.
+_MISSING_BLOB = object()
+
+#: Paced native-download attempts one stuck item gets before the item turns
+#: terminal: its media admits descriptor-only as ``content_missing`` and the
+#: conversation cursor advances past it. Both paced retries and outright
+#: rejected requests consume the budget.
+DOWNLOAD_ATTEMPT_BUDGET = 3
+
+#: How long a shutdown-cancelled staging await may keep the flush loop
+#: waiting for its worker before the scratch file's discard is deferred
+#: to a late cleanup task. A stalled write must not hold adapter shutdown
+#: (and with it native teardown and profile-lease release) indefinitely.
+STAGING_CLEANUP_WAIT_SECONDS = 5.0
+
 
 def validate_payload(
     result: RenderingResult, config: ChatmailConfig
-) -> tuple[int, str, str | None, str | None, str | None]:
+) -> tuple[int, str, str | None, str | None, str | None, AttachmentDescriptor | None]:
     """Validate the complete rendered claim before durable attempt admission."""
     payload = result.payload
     if result.target_adapter != config.adapter_id or not isinstance(payload, Mapping):
@@ -71,6 +106,20 @@ def validate_payload(
         conversation = config.destination(result.target_channel)
     except ValueError:
         raise AdapterPermanentError("Unconfigured Chatmail destination") from None
+    descriptor = None
+    if ATTACHMENT_PAYLOAD_KEY in payload:
+        try:
+            descriptor = AttachmentDescriptor.from_payload(
+                payload[ATTACHMENT_PAYLOAD_KEY]
+            )
+        except AttachmentDescriptorError:
+            raise AdapterPermanentError(
+                "Invalid rendered Chatmail attachment descriptor"
+            ) from None
+        if not descriptor.retained:
+            raise AdapterPermanentError(
+                "Chatmail attachment delivery requires retained content"
+            )
     text = payload.get("text")
     if (
         type(payload.get("chat_id")) is not int
@@ -83,9 +132,10 @@ def validate_payload(
             "override_sender_name",
             "reply_native_ref",
             "reply_fallback_text",
+            ATTACHMENT_PAYLOAD_KEY,
         }
         or not plain_text(text)
-        or not text.strip()
+        or (descriptor is None and not text.strip())
         or len(text.encode("utf-8")) > config.max_text_bytes
     ):
         raise AdapterPermanentError("Invalid rendered Chatmail addressing or text")
@@ -112,7 +162,102 @@ def validate_payload(
         override if isinstance(override, str) else None,
         reply_ref if isinstance(reply_ref, str) else None,
         reply_fallback if isinstance(reply_fallback, str) else None,
+        descriptor,
     )
+
+
+#: Stable suffixes for descriptors that carry no filename, keyed by the
+#: validated MIME type; unknown types keep a neutral binary name rather
+#: than the extensionless scratch name native would otherwise derive.
+_MIME_FALLBACK_SUFFIXES = {
+    "application/json": ".json",
+    "application/octet-stream": ".bin",
+    "application/pdf": ".pdf",
+    "application/zip": ".zip",
+    "audio/mpeg": ".mp3",
+    "audio/ogg": ".ogg",
+    "audio/wav": ".wav",
+    "image/gif": ".gif",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "text/html": ".html",
+    "text/plain": ".txt",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+}
+
+
+def _fallback_filename(mime_type: str | None) -> str:
+    """Derive a stable native filename when the descriptor has none."""
+    suffix = _MIME_FALLBACK_SUFFIXES.get(mime_type or "", ".bin")
+    return f"chatmail-attachment{suffix}"
+
+
+#: Canonical attachment kinds mapped to the native send draft's view types.
+_SEND_VIEWTYPES = {
+    "image": "Image",
+    "audio": "Audio",
+    "video": "Video",
+    "file": "File",
+}
+
+
+def _stage_file(state_dir: str, data: bytes) -> str:
+    """Write one attachment attempt's bytes to a private scratch file."""
+    handle, path = tempfile.mkstemp(prefix="chatmail-send-", dir=state_dir)
+    try:
+        with os.fdopen(handle, "wb") as file:
+            file.write(data)
+    except BaseException:
+        _discard_file(path)
+        raise
+    return path
+
+
+async def _release_after_read(
+    read_task: asyncio.Future[Any],
+    permit_cm: contextlib.AbstractAsyncContextManager[None],
+) -> None:
+    """Release one transfer permit only after its stalled read stops.
+
+    ``wait_for`` cancellation does not stop an already-running worker, so
+    the deadline error returns immediately while this reaper keeps the
+    permit held until the actual read finishes. The concurrency limit
+    therefore still counts the read that is still running, and no
+    replacement read can start in its place.
+    """
+    try:
+        await read_task
+    except Exception:  # nosec B110 - the stalled result is discarded
+        pass
+    finally:
+        await permit_cm.__aexit__(None, None, None)
+
+
+async def _discard_after_staging(staging: asyncio.Future[str]) -> None:
+    """Discard one scratch file once its stalled staging worker stops."""
+    try:
+        path = await asyncio.shield(staging)
+    except Exception:  # nosec B110 - a failed staging wrote no cleanup target
+        return
+    await asyncio.to_thread(_discard_file, path)
+
+
+def _discard_file(path: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
+def _sweep_staged_files(state_dir: str) -> None:
+    """Remove scratch files orphaned between staging and the native send."""
+    try:
+        entries = list(os.scandir(state_dir))
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name.startswith("chatmail-send-"):
+            _discard_file(entry.path)
 
 
 def _open_journal(state_dir: str, scope: str) -> Journal:
@@ -153,6 +298,17 @@ class ChatmailAdapter(AdapterContract):
         self._failed_ingress = 0
         self._reconnects = 0
         self._download_requests: dict[tuple[int, int], float] = {}
+        # Attempt counts survive session replacement: the native Failure
+        # history of a pending item is real. Entries clear when the item
+        # completes or turns terminal.
+        self._download_failures: dict[tuple[int, int], int] = {}
+        # Late staging workers whose scratch file is discarded only once
+        # the bounded shutdown cleanup wait gave up on them.
+        self._late_cleanups: set[asyncio.Task[None]] = set()
+        # Reapers that keep a transfer permit held while a stalled blob
+        # read drains past its deadline. Strong references only: asyncio
+        # keeps weak ones and would drop a running task.
+        self._stalled_transfers: set[asyncio.Task[None]] = set()
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -192,6 +348,7 @@ class ChatmailAdapter(AdapterContract):
             self.journal = await asyncio.to_thread(
                 _open_journal, self.config.state_dir, self._profile
             )
+            await asyncio.to_thread(_sweep_staged_files, self.config.state_dir)
             self._health_active = True
             # Keep failure reporting available, but wait for native connectivity
             # before publishing an account-readiness observation.
@@ -286,6 +443,106 @@ class ChatmailAdapter(AdapterContract):
         self._download_requests.clear()
         session.wake.set()
 
+    async def _resolve_attachment(
+        self, snapshot: Mapping[str, Any], event: Any
+    ) -> tuple[Any, InboundAttachmentContent | None]:
+        """Resolve one decoded media event under the runtime attachment seam.
+
+        Returns the event to admit together with verified bytes, or rewrites
+        the payload to an explicit unavailable descriptor when bytes cannot
+        be supplied. Transient transfer failures raise so the cursor stays
+        pending; missing native blobs record ``content_missing`` and admit.
+        """
+        descriptor = self._pending_descriptor(event)
+        if descriptor is None:
+            return event, None
+        seam = self.ctx.attachments if self.ctx is not None else None
+        if seam is None:
+            return attachment_unavailable(event, "policy_disabled"), None
+        if not seam.policy.enabled:
+            return attachment_unavailable(event, "policy_disabled"), None
+        cap = seam.policy.max_attachment_bytes
+        declared = descriptor.size_bytes
+        if type(declared) is int and declared > cap:
+            return attachment_unavailable(event, "oversized"), None
+        permit_cm = seam.permits.acquire()
+        held = False
+        try:
+            await permit_cm.__aenter__()
+            held = True
+            read_task = asyncio.ensure_future(
+                asyncio.to_thread(
+                    self._read_attachment_bytes, snapshot.get("file"), cap
+                )
+            )
+            try:
+                data = await asyncio.wait_for(
+                    asyncio.shield(read_task),
+                    seam.policy.transfer_timeout_seconds,
+                )
+            except TimeoutError:
+                # The deadline cancels the waiter, not the worker thread.
+                # Transfer the held permit to a reaper that releases it only
+                # once the actual read stops: the concurrency limit keeps
+                # counting the stalled read and no replacement read starts
+                # while it is still active.
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise RuntimeError(
+                    "Chatmail attachment transfer exceeded the deadline"
+                ) from None
+            except asyncio.CancelledError:
+                # A shutdown cancellation also leaves the shielded worker
+                # running: hand it the permit exactly as on deadline so the
+                # concurrency limit keeps counting the active read across
+                # an adapter restart, then propagate the cancellation.
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise
+        finally:
+            if held:
+                await permit_cm.__aexit__(None, None, None)
+        if data is None:
+            return attachment_unavailable(event, "oversized"), None
+        if data is _MISSING_BLOB:
+            return attachment_unavailable(event, "content_missing"), None
+        return event, InboundAttachmentContent(
+            data=data,
+            declared_size=declared if type(declared) is int else None,
+        )
+
+    def _reap_after_read(self, read_task: asyncio.Future[Any], permit_cm: Any) -> None:
+        """Hand one held permit to a reaper until the actual read stops."""
+        reaper = asyncio.ensure_future(_release_after_read(read_task, permit_cm))
+        reaper.add_done_callback(self._stalled_transfers.discard)
+        self._stalled_transfers.add(reaper)
+
+    @staticmethod
+    def _pending_descriptor(event: Any) -> AttachmentDescriptor | None:
+        """Return the retention-pending descriptor of a decoded media event."""
+        if event.event_kind != "message.file":
+            return None
+        try:
+            return declared_descriptor_from_event_payload(event.payload)
+        except AttachmentDescriptorError:
+            # Already resolved to a complete unavailable fact by decode.
+            return None
+
+    def _read_attachment_bytes(self, path: Any, cap: int) -> Any:
+        """Read at most *cap* bytes from one native blob.
+
+        ``None`` means the file exceeds the cap; ``_MISSING_BLOB`` means it
+        is unreadable. Runs off the event loop while holding a permit.
+        """
+        if not isinstance(path, str) or not path:
+            return _MISSING_BLOB
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(cap + 1)
+        except OSError:
+            return _MISSING_BLOB
+        return None if len(data) > cap else data
+
     async def _checkpoint(
         self, conversation: int, cursor: int, *, update_cursor: bool = True
     ) -> None:
@@ -322,6 +579,12 @@ class ChatmailAdapter(AdapterContract):
         if first_error is not None:
             raise first_error
 
+    def _provenance(self, conversation: int, message_id: int) -> IngressProvenance:
+        """Classify one inbound ID against its conversation's recovery head."""
+        return (
+            "recovered" if message_id <= self._recovery_heads[conversation] else "live"
+        )
+
     async def _scan_chat(self, conversation: int) -> None:
         session = self.session
         codec = self.codec
@@ -342,14 +605,18 @@ class ChatmailAdapter(AdapterContract):
                 raise SessionError(
                     "Chatmail message changed conversation during admission"
                 )
-            # A partial text message may become complete using the same
-            # native ID. Keep its cursor pending rather than lose it.
-            if snapshot.get("viewType") == "Text":
+            # A partial text or media message may become complete using the
+            # same native ID. Keep its cursor pending rather than lose it.
+            if (
+                snapshot.get("viewType") == "Text"
+                or snapshot.get("viewType") in MEDIA_VIEW_TYPES
+            ):
                 download = snapshot.get("downloadState")
                 if download == "Undecipherable":
                     # Native content is terminally unreadable; do not block
                     # newer items forever waiting for an impossible download.
                     self._download_requests.pop((conversation, message_id), None)
+                    self._download_failures.pop((conversation, message_id), None)
                     await self._checkpoint(conversation, message_id)
                     continue
                 if download != "Done":
@@ -365,8 +632,56 @@ class ChatmailAdapter(AdapterContract):
                             and now >= self._download_requests[key]
                         )
                     ):
+                        if (
+                            self._download_failures.get(key, 0)
+                            >= DOWNLOAD_ATTEMPT_BUDGET
+                        ):
+                            # The paced retry budget is exhausted: the native
+                            # download never completes, whether every attempt
+                            # failed on its own or native refused the request
+                            # outright. A media item admits descriptor-only
+                            # with the honest content_missing fact; a text
+                            # item advances without admission rather than
+                            # fabricate partial content. Either way the
+                            # cursor no longer waits on it.
+                            self._download_requests.pop(key, None)
+                            event = codec.decode(
+                                snapshot,
+                                timestamp=ctx.clock(),
+                                exhausted_reason="content_missing",
+                            )
+                            if event is not None:
+                                provenance = self._provenance(conversation, message_id)
+                                await self.admit_inbound(
+                                    event, provenance, attachment=None
+                                )
+                            else:
+                                # No admission recorded this drop: without its
+                                # content, a text item has no admissible facts.
+                                # Keep the identity; never content or paths.
+                                ctx.logger.warning(
+                                    "chatmail download budget exhausted; message "
+                                    "%s in chat %s was skipped without admission",
+                                    message_id,
+                                    conversation,
+                                )
+                            await self._checkpoint(conversation, message_id)
+                            # The budget clears only once the terminal
+                            # checkpoint is durable: a persistence retry can
+                            # then repeat admission with the same canonical
+                            # identity without restarting native downloads.
+                            self._download_failures.pop(key, None)
+                            await asyncio.sleep(0)
+                            continue
                         # Retry failed native downloads without a wakeup-driven
                         # busy loop. InProgress remains owned by native core.
+                        # Charge at most one slot per paced retry. A rejected
+                        # RPC can leave the same Failure snapshot in place.
+                        counted = download == "Failure"
+                        if counted:
+                            self._download_failures[key] = (
+                                self._download_failures.get(key, 0) + 1
+                            )
                         self._download_requests[key] = (
                             now + self.config.poll_interval_seconds
                         )
@@ -377,23 +692,32 @@ class ChatmailAdapter(AdapterContract):
                                 message_id,
                             )
                         except RpcCallError:
-                            # No request is in flight. The scan error makes the
-                            # runtime wait one polling interval before retrying.
+                            # Native can refuse the request without starting a
+                            # download or changing the snapshot state, so the
+                            # rejection must consume budget itself: otherwise
+                            # a persistently rejected item re-requests on
+                            # every poll and blocks newer messages in its
+                            # chat forever. No request is in flight; the scan
+                            # error makes the runtime wait one polling
+                            # interval before retrying. A Failure snapshot
+                            # already counted this interaction above.
+                            if not counted:
+                                self._download_failures[key] = (
+                                    self._download_failures.get(key, 0) + 1
+                                )
                             self._download_requests.pop(key, None)
                             raise RuntimeError(
                                 "Chatmail download was rejected"
                             ) from None
                     break
                 self._download_requests.pop((conversation, message_id), None)
+                self._download_failures.pop((conversation, message_id), None)
             event = codec.decode(snapshot, timestamp=ctx.clock())
             if event is not None:
+                event, attachment = await self._resolve_attachment(snapshot, event)
                 try:
-                    provenance: IngressProvenance = (
-                        "recovered"
-                        if message_id <= self._recovery_heads[conversation]
-                        else "live"
-                    )
-                    await self.admit_inbound(event, provenance)
+                    provenance = self._provenance(conversation, message_id)
+                    await self.admit_inbound(event, provenance, attachment=attachment)
                 except Exception:
                     self._failed_ingress += 1
                     raise
@@ -404,9 +728,14 @@ class ChatmailAdapter(AdapterContract):
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         """Admit one validated attempt, reply target included, to the journal."""
-        conversation, text, override, reply_ref, reply_fallback = validate_payload(
-            result, self.config
-        )
+        (
+            conversation,
+            text,
+            override,
+            reply_ref,
+            reply_fallback,
+            descriptor,
+        ) = validate_payload(result, self.config)
         provenance = result.attempt_provenance
         if self.ctx is None:
             raise AdapterSendError("Chatmail adapter is not accepting deliveries")
@@ -429,22 +758,65 @@ class ChatmailAdapter(AdapterContract):
             or self._task.done()
         ):
             raise AdapterSendError("Chatmail adapter is not accepting deliveries")
+        attachment = None
+        if descriptor is not None:
+            attachment = await self._stage_attachment(result, descriptor)
+        permit_cm: contextlib.AbstractAsyncContextManager[None] | None = None
+        held = False
+        if attachment is not None:
+            seam = self.ctx.attachments
+            if seam is None:
+                raise AdapterSendError(
+                    "Chatmail attachment transfer seam is unavailable",
+                    retry_after_seconds=self.config.poll_interval_seconds,
+                )
+            # The enqueue materializes the journaled blob again: a repeat
+            # delivery compares the full stored bytes against the queued
+            # row, so it re-enters the same runtime-wide concurrency gate
+            # the staging load used. No deadline applies to the local
+            # journal write.
+            permit_cm = seam.permits.acquire()
+            try:
+                await permit_cm.__aenter__()
+            except AttachmentTransferPermitTimeoutError:
+                raise AdapterSendError(
+                    "Chatmail attachment transfer permit is unavailable",
+                    retry_after_seconds=self.config.poll_interval_seconds,
+                ) from None
+            held = True
         try:
-            await asyncio.to_thread(
-                self.journal.enqueue,
-                provenance,
-                conversation,
-                text,
-                self.config.max_pending,
-                override,
-                reply_ref,
-                reply_fallback,
+            enqueue_task = asyncio.ensure_future(
+                asyncio.to_thread(
+                    self.journal.enqueue,
+                    provenance,
+                    conversation,
+                    text,
+                    self.config.max_pending,
+                    override,
+                    reply_ref,
+                    reply_fallback,
+                    attachment,
+                )
             )
+            try:
+                await asyncio.shield(enqueue_task)
+            except asyncio.CancelledError:
+                if permit_cm is not None:
+                    # A shutdown cancellation leaves the enqueue comparison
+                    # draining in its worker: hand the held permit to the
+                    # same reaper the staging wait uses, so the cap keeps
+                    # counting the write until it stops, then propagate.
+                    held = False
+                    self._reap_after_read(enqueue_task, permit_cm)
+                raise
         except PendingLimitError:
             raise AdapterSendError(
                 "Chatmail durable queue is full",
                 retry_after_seconds=self.config.poll_interval_seconds,
             ) from None
+        finally:
+            if permit_cm is not None and held:
+                await permit_cm.__aexit__(None, None, None)
         if self.session is not None:
             self.session.wake.set()
         return AdapterHandoffResult(
@@ -453,6 +825,145 @@ class ChatmailAdapter(AdapterContract):
             native_channel_id=result.target_channel,
             note="Retained in the private Chatmail queue; SMTP handoff is pending",
         )
+
+    async def _stage_attachment(
+        self, result: RenderingResult, descriptor: AttachmentDescriptor
+    ) -> tuple[str | None, str | None, str | None, bytes]:
+        """Load retained bytes under the runtime seam for durable staging.
+
+        The runtime-wide transfer permit bounds concurrency and the policy
+        deadline bounds the load; content that storage cannot return
+        verifiably fails permanently instead of degrading the message.
+        """
+        ctx = self.ctx
+        seam = ctx.attachments if ctx is not None else None
+        if seam is None:
+            raise AdapterPermanentError(
+                "Chatmail attachment delivery requires the runtime attachment seam"
+            )
+        if not seam.policy.enabled:
+            raise AdapterPermanentError("Chatmail attachment policy is disabled")
+        cap = seam.policy.max_attachment_bytes
+        if type(descriptor.size_bytes) is int and descriptor.size_bytes > cap:
+            raise AdapterPermanentError(
+                "Chatmail attachment exceeds the configured attachment budget"
+            )
+        # Only a validated retained reference loads bytes; a descriptor
+        # without one fails closed instead of manufacturing a reference.
+        content_ref = descriptor.content_ref
+        if not isinstance(content_ref, str):
+            raise AdapterPermanentError(
+                "Chatmail attachment delivery requires a retained content reference"
+            )
+        permit_cm = seam.permits.acquire()
+        held = False
+        try:
+            try:
+                await permit_cm.__aenter__()
+            except AttachmentTransferPermitTimeoutError:
+                raise AdapterSendError(
+                    "Chatmail attachment transfer permit is unavailable",
+                    retry_after_seconds=self.config.poll_interval_seconds,
+                ) from None
+            held = True
+            read_task = asyncio.ensure_future(
+                seam.content.load_for_event(result.event_id, content_ref)
+            )
+            try:
+                stored = await asyncio.wait_for(
+                    asyncio.shield(read_task),
+                    seam.policy.transfer_timeout_seconds,
+                )
+            except TimeoutError:
+                # The deadline cancels the waiter, not the load: hand the
+                # held permit to a reaper that releases it once the actual
+                # load stops, so the cap keeps counting the stalled transfer.
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise AdapterSendError(
+                    "Chatmail attachment transfer exceeded the deadline"
+                ) from None
+            except asyncio.CancelledError:
+                # A shutdown cancellation also leaves the load running:
+                # hand it the permit exactly as on deadline, then propagate.
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise
+            except AttachmentContentUnavailableError:
+                raise AdapterPermanentError(
+                    "Chatmail attachment content is unavailable"
+                ) from None
+        finally:
+            if held:
+                await permit_cm.__aexit__(None, None, None)
+        if stored.size_bytes > cap:
+            raise AdapterPermanentError(
+                "Chatmail attachment exceeds the configured attachment budget"
+            )
+        return (descriptor.kind, descriptor.filename, descriptor.mime_type, stored.data)
+
+    async def _load_journaled_bytes(
+        self, journal: Journal, identity: str
+    ) -> tuple[bytes | None, str | None]:
+        """Load one queued attempt's blob under the runtime transfer seam.
+
+        Core's permit doctrine bounds every full-blob read: the journaled
+        copy re-reads the complete bytes at flush time, so it re-enters the
+        same runtime-wide concurrency gate and policy deadline the
+        delivery-time load used. Text-only rows never touch the seam.
+
+        Refuse missing or over-budget journal data before native submission.
+        A file attempt must never silently turn into a caption-only send.
+        """
+        seam = self.ctx.attachments if self.ctx is not None else None
+        if seam is None or not seam.policy.enabled:
+            raise AdapterSendError(
+                "Chatmail attachment transfer seam is unavailable",
+                retry_after_seconds=self.config.poll_interval_seconds,
+            )
+        permit_cm = seam.permits.acquire()
+        held = False
+        try:
+            try:
+                await permit_cm.__aenter__()
+            except AttachmentTransferPermitTimeoutError:
+                raise AdapterSendError(
+                    "Chatmail attachment transfer permit is unavailable",
+                    retry_after_seconds=self.config.poll_interval_seconds,
+                ) from None
+            held = True
+            read_task = asyncio.ensure_future(
+                asyncio.to_thread(journal.file_data, identity)
+            )
+            try:
+                data = await asyncio.wait_for(
+                    asyncio.shield(read_task),
+                    seam.policy.transfer_timeout_seconds,
+                )
+            except TimeoutError:
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise AdapterSendError(
+                    "Chatmail attachment transfer exceeded the deadline"
+                ) from None
+            except asyncio.CancelledError:
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise
+        finally:
+            if held:
+                await permit_cm.__aexit__(None, None, None)
+        if data is None:
+            return None, "attachment_missing"
+        if len(data) > seam.policy.max_attachment_bytes:
+            return None, "oversized"
+        return data, None
+
+    def _defer_staging_discard(self, staging: asyncio.Future[str]) -> None:
+        """Discard one scratch file after its late staging worker stops."""
+        late = asyncio.ensure_future(_discard_after_staging(staging))
+        late.add_done_callback(self._late_cleanups.discard)
+        self._late_cleanups.add(late)
 
     def _reply_id(self, reference: str) -> int | None:
         """Parse a profile-scoped local message ID without accepting aliases."""
@@ -531,34 +1042,104 @@ class ChatmailAdapter(AdapterContract):
                             quote_id = candidate
                         else:
                             body = row["fallback_body"]
-                    await asyncio.to_thread(
-                        journal.update, row["identity"], "submitting"
-                    )
-                    # Commit the claim immediately before invoking native send.
-                    # A crash or RPC rejection after this point is uncertain.
-                    message = {"text": body}
-                    if quote_id is not None:
-                        message["quotedMessageId"] = quote_id
-                    if row["sender_override"] is not None:
-                        message["overrideSenderName"] = row["sender_override"]
-                    try:
-                        message_id = await session.call(
-                            "send_msg",
-                            self.config.account_id,
-                            row["chat"],
-                            message,
+                    staged = None
+                    staging = None
+                    data = None
+                    refused = None
+                    if row["file_kind"] is not None:
+                        data, refused = await self._load_journaled_bytes(
+                            journal, row["identity"]
                         )
-                    except RpcCallError:
-                        session.wake.set()
-                        continue
-                    if type(message_id) is not int or message_id <= 9:
-                        raise SessionError(
-                            "Chatmail returned an invalid queued message ID"
+                    # Text-only rows never read a staged blob.
+                    if refused is not None:
+                        # An unusable attachment never degrades the message to
+                        # a bare caption nor sends over-cap bytes: the queued
+                        # attempt turns terminal through the existing feedback
+                        # path instead of reaching native.
+                        await asyncio.to_thread(
+                            journal.update, row["identity"], refused
                         )
-                    await asyncio.to_thread(
-                        journal.update, row["identity"], "pending", message_id
-                    )
-                    row["status"], row["native"] = "pending", message_id
+                        row["status"] = refused
+                    else:
+                        try:
+                            if data is not None:
+                                # Stage before the uncertain-submission marker: a
+                                # staging failure has not reached the native send,
+                                # so the attempt stays cleanly retryable. The
+                                # await is shielded so a shutdown cancellation can
+                                # still observe the worker's eventual path.
+                                staging = asyncio.ensure_future(
+                                    asyncio.to_thread(
+                                        _stage_file, self.config.state_dir, data
+                                    )
+                                )
+                                staged = await asyncio.shield(staging)
+                            await asyncio.to_thread(
+                                journal.update, row["identity"], "submitting"
+                            )
+                            # Commit the claim immediately before invoking native send.
+                            # A crash or RPC rejection after this point is uncertain.
+                            message = {"text": body}
+                            if quote_id is not None:
+                                message["quotedMessageId"] = quote_id
+                            if row["sender_override"] is not None:
+                                message["overrideSenderName"] = row["sender_override"]
+                            if staged is not None:
+                                viewtype = _SEND_VIEWTYPES.get(row["file_kind"])
+                                if viewtype is not None:
+                                    message["viewtype"] = viewtype
+                                if row["file_name"]:
+                                    message["filename"] = row["file_name"]
+                                else:
+                                    # A descriptor without a filename would send the
+                                    # extensionless scratch name; derive a stable
+                                    # name from the validated MIME type instead.
+                                    message["filename"] = _fallback_filename(
+                                        row["file_mime"]
+                                    )
+                                message["file"] = staged
+                            message_id = await session.call(
+                                "send_msg",
+                                self.config.account_id,
+                                row["chat"],
+                                message,
+                            )
+                            # Persist the completed send before the cleanup
+                            # awaits: a cancellation during cleanup must not
+                            # bury a finished submission as uncertain.
+                            if type(message_id) is not int or message_id <= 9:
+                                raise SessionError(
+                                    "Chatmail returned an invalid queued message ID"
+                                )
+                            await asyncio.to_thread(
+                                journal.update, row["identity"], "pending", message_id
+                            )
+                            row["status"], row["native"] = "pending", message_id
+                        except RpcCallError:
+                            session.wake.set()
+                            continue
+                        finally:
+                            if staging is not None and staged is None:
+                                # Shutdown cancelled the staging await, but the
+                                # worker still writes the scratch file: keep the
+                                # wait bounded so a stalled write cannot hold
+                                # adapter shutdown (and with it native teardown
+                                # and profile-lease release) indefinitely. A late
+                                # completion still discards the file.
+                                try:
+                                    staged = await asyncio.wait_for(
+                                        asyncio.shield(staging),
+                                        STAGING_CLEANUP_WAIT_SECONDS,
+                                    )
+                                except TimeoutError:
+                                    self._defer_staging_discard(staging)
+                                except Exception:
+                                    staged = None
+                            if staged is not None:
+                                # The native send copies the file into its own
+                                # blob store before the RPC returns; any earlier
+                                # failure must not leave plaintext bytes behind.
+                                await asyncio.to_thread(_discard_file, staged)
             if row["status"] == "pending":
                 try:
                     snapshot = await session.call(
@@ -597,6 +1178,24 @@ class ChatmailAdapter(AdapterContract):
                     attempt_provenance=provenance,
                     outcome="abandoned",
                     error="Chatmail queued attempt expired before native submission; message was not sent",
+                )
+            elif row["status"] == "oversized":
+                feedback = DeferredHandoffFailed(
+                    attempt_provenance=provenance,
+                    outcome="permanent_failed",
+                    error=(
+                        "Chatmail attachment exceeds the currently configured "
+                        "budget; the queued message was not sent"
+                    ),
+                )
+            elif row["status"] == "attachment_missing":
+                feedback = DeferredHandoffFailed(
+                    attempt_provenance=provenance,
+                    outcome="permanent_failed",
+                    error=(
+                        "Chatmail staged attachment bytes are unavailable; "
+                        "the queued message was not sent"
+                    ),
                 )
             elif row["status"] in {"submitting", "abandoned"}:
                 feedback = DeferredHandoffFailed(

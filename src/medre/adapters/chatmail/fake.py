@@ -17,11 +17,16 @@ from .adapter import ChatmailAdapter, validate_payload
 from .config import ChatmailConfig, chat_id
 from .startup_info import build_startup_info
 
+#: Maximum history size for the fake's delivery records, mirroring the
+#: bounded tracking lists of the core fake adapters.
+_FAKE_HISTORY_LIMIT = 1000
+
 
 class FakeChatmailAdapter(ChatmailAdapter):
     def __init__(self, adapter_id: str, config: ChatmailConfig | None = None) -> None:
         super().__init__(config or ChatmailConfig(adapter_id, chats=(10,)))
         self.delivered_payloads: list[RenderingResult] = []
+        self.delivered_attachments: list[tuple[str, str | None, int]] = []
         self._started = False
 
     async def start(self, ctx: AdapterContext) -> None:
@@ -39,11 +44,25 @@ class FakeChatmailAdapter(ChatmailAdapter):
         channel = chat_id(result.target_channel)
         if channel not in config.chats:
             config = replace(config, chats=(*config.chats, channel))
-        validate_payload(result, config)
+        descriptor = validate_payload(result, config)[-1]
         if not self._started:
             raise AdapterSendError("Chatmail fake is not started")
+        if descriptor is not None:
+            # The offline lane drives the same seam staging as the real
+            # delivery leg: bytes load under one transfer permit and the
+            # policy deadline, and the measured length is recorded against
+            # the claimed descriptor facts. Content is never fabricated and
+            # never retained: the fake keeps no durable journal, so the
+            # journaled half of the real delivery leg stays native-owned.
+            _kind, _filename, _mime, data = await self._stage_attachment(
+                result, descriptor
+            )
+            self.delivered_attachments.append(
+                (descriptor.kind, descriptor.filename, len(data))
+            )
+            del self.delivered_attachments[:-_FAKE_HISTORY_LIMIT]
         self.delivered_payloads.append(result)
-        del self.delivered_payloads[:-1000]
+        del self.delivered_payloads[:-_FAKE_HISTORY_LIMIT]
         return AdapterHandoffResult(
             native_message_id=f"fake-chatmail:{uuid4().hex}",
             native_channel_id=result.target_channel,
@@ -85,32 +104,58 @@ class FakeChatmailAdapter(ChatmailAdapter):
         text: str,
         event_kind: str = "message.created",
         channel: str | None = None,
+        attachment: tuple[str, str, int] | None = None,
     ) -> CanonicalEvent:
+        """Decode one fake native snapshot through the provider's codec.
+
+        ``attachment`` is one media message's declared ``(filename,
+        mime_type, size_bytes)`` triple and requires the ``message.file``
+        kind; the decoded descriptor stays retention-pending, so no content
+        is fabricated. Without it the fake builds text events only.
+        """
         from dataclasses import replace
 
         import msgspec
 
         from .codec import ChatmailCodec
 
-        if event_kind not in {"message.created", "message.text"}:
-            raise ValueError("Chatmail fake source supports text messages")
+        if attachment is None:
+            if event_kind not in {"message.created", "message.text"}:
+                raise ValueError("Chatmail fake source supports text messages")
+        elif event_kind != "message.file":
+            raise ValueError("an attachment claim requires the message.file kind")
         conversation = chat_id(channel or str(self.config.chats[0]))
         config = replace(
             self.config, chats=tuple(set(self.config.chats) | {conversation})
         )
+        native = {
+            "id": 10 + uuid4().int % 4_000_000_000,
+            "chatId": conversation,
+            "fromId": 10,
+            "text": text,
+            "state": 10,
+            "downloadState": "Done",
+            "viewType": "Text",
+            "isInfo": False,
+            "isEdited": False,
+            "sender": {"isBlocked": False, "displayName": "Alice"},
+        }
+        if attachment is not None:
+            filename, mime_type, size_bytes = attachment
+            # A Done media snapshot: the codec reads declared facts only,
+            # and resolving the fake blob path honestly reports the content
+            # missing instead of inventing bytes.
+            native.update(
+                {
+                    "viewType": "File",
+                    "file": f"/native/fake-blobs/{filename}",
+                    "fileName": filename,
+                    "fileMime": mime_type,
+                    "fileBytes": size_bytes,
+                }
+            )
         event = ChatmailCodec(config, "fake-profile").decode(
-            {
-                "id": 10 + uuid4().int % 4_000_000_000,
-                "chatId": conversation,
-                "fromId": 10,
-                "text": text,
-                "state": 10,
-                "downloadState": "Done",
-                "viewType": "Text",
-                "isInfo": False,
-                "isEdited": False,
-                "sender": {"isBlocked": False, "displayName": "Alice"},
-            },
+            native,
             timestamp=self.ctx.clock() if self.ctx else datetime.now(timezone.utc),
         )
         if event is None:

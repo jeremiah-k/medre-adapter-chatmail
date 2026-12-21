@@ -6,6 +6,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from medre.adapters.metadata import project_source_fields
+from medre.core.events.attachments import (
+    ATTACHMENT_PAYLOAD_KEY,
+    attachment_descriptor_from_event_payload,
+)
 from medre.core.events.canonical import CanonicalEvent
 from medre.core.events.text import select_message_body
 from medre.core.rendering.attribution import (
@@ -20,6 +24,17 @@ from medre.core.rendering.relations import (
 from medre.core.rendering.renderer import RenderingContext, RenderingResult
 
 from .config import ChatmailConfig, plain_text, sender_name
+
+
+class ChatmailAttachmentUnavailableError(RuntimeError):
+    """Fail-close signal: an unavailable attachment cannot be delivered.
+
+    Raised when a ``message.file`` event carries no validated descriptor or
+    one without retained content.  The message carries the stable reason
+    code ``attachment_unavailable:<reason>`` (a core descriptor
+    unavailable-reason code) so delivery evidence explains
+    capability-versus-availability.  A text substitute is never sent.
+    """
 
 
 class ChatmailRenderer:
@@ -41,6 +56,10 @@ class ChatmailRenderer:
             and ctx.delivery_strategy != "skip"
             and (
                 event.event_kind in {"message.created", "message.text"}
+                or (
+                    event.event_kind == "message.file"
+                    and ctx.delivery_strategy == "direct"
+                )
                 or (ctx.delivery_strategy == "fallback_text" and bool(event.relations))
             )
         )
@@ -64,6 +83,21 @@ class ChatmailRenderer:
             raise ValueError("Chatmail rendering requires a configured chat-ID channel")
         destination = config.destination(ctx.target_channel)
         text = select_message_body(event.payload)
+        descriptor = None
+        if event.event_kind == "message.file":
+            descriptor = attachment_descriptor_from_event_payload(event.payload)
+            if descriptor is None:
+                # No descriptor payload at all (event never retained) fails
+                # closed like an explicitly unavailable descriptor.
+                raise ChatmailAttachmentUnavailableError(
+                    "attachment_unavailable:not_retained"
+                )
+            if not descriptor.retained:
+                # Unavailable content cannot be fabricated at the destination;
+                # the stable reason code names why the content is missing.
+                raise ChatmailAttachmentUnavailableError(
+                    f"attachment_unavailable:{descriptor.unavailable_reason}"
+                )
         fallback = ctx.delivery_strategy == "fallback_text"
         replies = [rel for rel in event.relations if rel.relation_type == "reply"]
         reply_id = None
@@ -76,7 +110,7 @@ class ChatmailRenderer:
         text = compose_relation_text(
             event, text, represented=(replies[0],) if reply_id is not None else ()
         )
-        if not text.strip():
+        if not text.strip() and descriptor is None:
             raise ValueError("Chatmail message body must not be empty")
         attr_config = self.source_attribution.get(event.source_adapter)
         native = dict(event.metadata.native.data) if event.metadata.native else {}
@@ -101,7 +135,7 @@ class ChatmailRenderer:
         if prefix.formatting_error:
             raise ValueError("Invalid Chatmail relay prefix template")
         text = prefix.rendered_prefix + text
-        if not text.strip() or not plain_text(text):
+        if not plain_text(text) or (not text.strip() and descriptor is None):
             raise ValueError("Chatmail message requires non-empty text")
         # Fail rather than silently cut an identity prefix or message content.
         limits = [config.max_text_bytes]
@@ -112,6 +146,8 @@ class ChatmailRenderer:
         ):
             raise ValueError("Rendered Chatmail text exceeds the destination budget")
         payload: dict[str, Any] = {"text": text, "chat_id": destination}
+        if descriptor is not None:
+            payload[ATTACHMENT_PAYLOAD_KEY] = descriptor.to_payload()
         # Core binds stored references to this exact destination. A relation's
         # own native ref cannot override an ambiguous or unavailable binding.
         # The active profile and native chat are checked again before sending.

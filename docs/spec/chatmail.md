@@ -53,9 +53,12 @@ durable admission seam before its cursor advances. A checkpoint failure MUST
 leave the message retryable with the same canonical identity. A partial text
 message MUST NOT advance its cursor; other chats may continue independently.
 `Available` text triggers one native full-download request until its state changes.
-`Failure` remains retryable pending further native action, while
-`Undecipherable` is terminal and advances without a text admission. New native
-message IDs can replace an incomplete item after download.
+`Failure` retries at most once per polling interval within a bounded attempt
+budget; past the budget the item is terminal — a media message admits
+descriptor-only with `content_missing` and a text item advances without a text
+admission — so one natively stuck download cannot hold a conversation cursor
+forever. `Undecipherable` remains terminal and advances without a text
+admission. New native message IDs can replace an incomplete item after download.
 
 SDK notifications are coalesced into a wakeup rather than retained in unbounded
 Python account queues. Diagnostic-only event batches do not trigger a full
@@ -122,12 +125,20 @@ retryable without preventing other chats from progressing or outgoing feedback
 from being flushed. Shutdown stops ingress and retains pending native correlation.
 Diagnostics MUST omit private paths, QR payloads and credentials.
 
-Capabilities advertise text, direct and group conversations, store-and-forward,
-and native replies for validated, same-profile/same-chat text targets, with
-readable fallback for unavailable targets. Threads remain fallback-only. Each
-instance exposes its configured text budget.
-Attachments, native mutations, read receipt forwarding, typing notifications,
-presence, puppeting and bridge-wide encryption are not advertised.
+Capabilities advertise text, attachments, direct and group conversations,
+store-and-forward, and native replies for validated, same-profile/same-chat
+text targets, with readable fallback for unavailable targets. Threads remain
+fallback-only. Each instance exposes its configured text budget.
+Native mutations, read receipt forwarding, typing notifications, presence,
+puppeting and bridge-wide encryption are not advertised.
+
+Media messages admit through the runtime attachment seam: blob bytes are read
+under the transfer permits and policy deadline, size budgets refuse oversized
+content, and bytes that cannot be supplied admit an explicit unavailable
+descriptor instead of skipping the message. Outbound attachment claims render
+only from retained descriptors, and delivery loads their bytes through the same
+seam into the durable queue.
+
 `metadata_fields` stays false: the adapter validates renderer payloads but has
 no native channel that transmits structured metadata fields, and core's
 bridge-context copy of `public_facts` is not a chatmail transport capability.
@@ -135,16 +146,18 @@ bridge-context copy of `public_facts` is not a chatmail transport capability.
 addresses managed by Delta Chat's key-contact model, which is not an
 adapter-level identity-encryption capability MEDRE can report.
 
-Failed partial downloads are retried at most once per polling interval; native
-`InProgress` work is not resubmitted. Profile CLI commands honor environment
-overrides, escape terminal controls in peer labels, and keep native exception
-details out of public output. No native session remains open during QR input.
+Failed partial downloads are retried at most once per polling interval inside
+the bounded attempt budget; native `InProgress` work is not resubmitted.
+Profile CLI commands honor environment overrides, escape terminal controls in
+peer labels, and keep native exception details out of public output. No native
+session remains open during QR input.
 
 Recovered queued attempts MUST report that native submission never occurred;
 only recovered submission claims have an uncertain native outcome. Neither is
 resubmitted using an expired dispatch attempt. RPC request rejections during a
 conversation scan leave the native session running and other chats progressing.
-The polling interval bounds retries after a rejected download.
+The polling interval paces retries after a rejected download, and those
+attempts consume the same bounded budget.
 
 Profile shutdown MUST release its lease even if draining native calls times out.
 Shutdown kills the owned native process when its close drain misses the

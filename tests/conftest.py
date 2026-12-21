@@ -11,6 +11,7 @@ from medre.core.contracts.adapter import AdapterContext
 from medre.core.events.delivery import DeliveryAttemptProvenance
 from medre.core.rendering.renderer import RenderingResult
 
+from medre.adapters.chatmail.adapter import ChatmailAdapter
 from medre.adapters.chatmail.config import ChatmailConfig
 
 NOW = datetime(2026, 10, 18, tzinfo=timezone.utc)
@@ -52,6 +53,24 @@ def snapshot(message_id=20, **updates):
     }
 
 
+def media_snapshot(message_id=21, **updates):
+    """A downloaded image message in the pinned 2.72.0 snapshot shape."""
+    media = snapshot(
+        message_id,
+        viewType="Image",
+        file="/native/profile-uuid/dc.db-blobs/photo.jpg",
+        fileName="photo.jpg",
+        fileMime="image/jpeg",
+        fileBytes=3,
+        duration=0,
+        dimensionsWidth=64,
+        dimensionsHeight=64,
+        text="A photo",
+    )
+    media.update(updates)
+    return media
+
+
 def attempt(number=1):
     return DeliveryAttemptProvenance(
         event_id="event",
@@ -75,6 +94,18 @@ def rendered(provenance=None, **updates):
             **updates,
         }
     )
+
+
+PHOTO_BYTES = b"\x89PNG-noise"
+
+
+@pytest.fixture
+def media_blob(tmp_path):
+    """One native blob-dir file with known bytes."""
+    path = tmp_path / "blobs" / "photo.jpg"
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.write_bytes(PHOTO_BYTES)
+    return path
 
 
 @pytest.fixture
@@ -118,6 +149,13 @@ async def wait_until(predicate, *, timeout=3):
     finally:
         if handle is not None:
             handle.cancel()
+
+
+class ManualIngressAdapter(ChatmailAdapter):
+    """Drive ingress steps explicitly without a concurrent background scan."""
+
+    async def _run(self):
+        await asyncio.Event().wait()
 
 
 class NativeSession:
@@ -177,6 +215,11 @@ class NativeSession:
         if name == "send_msg":
             self.sent.append(args)
             key = max([9, *self.messages]) + 1
-            self.messages[key] = snapshot(key, fromId=1, state=20, text=args[2]["text"])
+            self.messages[key] = snapshot(
+                key,
+                fromId=1,
+                state=getattr(self, "sent_state", 20),
+                text=args[2].get("text"),
+            )
             return key
         raise AssertionError(name)
