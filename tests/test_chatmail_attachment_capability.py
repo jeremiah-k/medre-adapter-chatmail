@@ -1,7 +1,13 @@
 """Declared Chatmail attachment capability, real and fake."""
 
+import pytest
+from attachment_seam import PHOTO_BYTES, StubContent, make_seam
 from conftest import rendered
-from medre.core.events.attachments import ATTACHMENT_PAYLOAD_KEY
+from medre.core.contracts.adapter import AdapterPermanentError
+from medre.core.events.attachments import (
+    ATTACHMENT_PAYLOAD_KEY,
+    declared_descriptor_from_event_payload,
+)
 
 from medre.adapters.chatmail.adapter import CAPABILITIES
 from medre.adapters.chatmail.fake import FakeChatmailAdapter
@@ -29,8 +35,11 @@ def test_attachments_capability_is_declared():
     assert CAPABILITIES.attachments is True
 
 
-async def test_fake_adapter_declares_and_validates_attachments(config, context):
+async def test_fake_adapter_declares_and_stages_attachments(config, context):
+    """The fake drives the real seam staging and records the loaded bytes."""
     ctx, _ = context
+    content = StubContent({("event", FILE_REF): PHOTO_BYTES})
+    ctx.attachments = make_seam(content=content)
     fake = FakeChatmailAdapter("mail", config)
     await fake.start(ctx)
     try:
@@ -38,5 +47,51 @@ async def test_fake_adapter_declares_and_validates_attachments(config, context):
         assert info.capabilities.attachments is True
         await fake.deliver(rendered_file_result())
         assert fake.delivered_payloads
+        assert fake.delivered_attachments == [("image", "photo.jpg", len(PHOTO_BYTES))]
+        assert content.calls == [("event", FILE_REF)]
     finally:
         await fake.stop()
+
+
+async def test_fake_refuses_attachments_without_the_seam(config, context):
+    ctx, _ = context
+    fake = FakeChatmailAdapter("mail", config)
+    await fake.start(ctx)
+    try:
+        with pytest.raises(AdapterPermanentError):
+            await fake.deliver(rendered_file_result())
+        assert not fake.delivered_payloads
+        assert not fake.delivered_attachments
+    finally:
+        await fake.stop()
+
+
+def test_fake_make_event_builds_file_events(config, context):
+    ctx, _ = context
+    fake = FakeChatmailAdapter("mail", config)
+    event = fake.make_event(
+        text="A photo",
+        event_kind="message.file",
+        attachment=("photo.jpg", "image/jpeg", 3),
+    )
+    assert event.event_kind == "message.file"
+    assert event.payload["body"] == "A photo"
+    descriptor = declared_descriptor_from_event_payload(event.payload)
+    assert descriptor is not None
+    assert descriptor.kind == "file"
+    assert descriptor.filename == "photo.jpg"
+    assert descriptor.mime_type == "image/jpeg"
+    assert descriptor.size_bytes == 3
+
+
+def test_fake_make_event_rejects_mismatched_claims(config, context):
+    ctx, _ = context
+    fake = FakeChatmailAdapter("mail", config)
+    with pytest.raises(ValueError):
+        fake.make_event(text="hi", event_kind="message.file")
+    with pytest.raises(ValueError):
+        fake.make_event(
+            text="hi",
+            event_kind="message.text",
+            attachment=("photo.jpg", "image/jpeg", 3),
+        )
