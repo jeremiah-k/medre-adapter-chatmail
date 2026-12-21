@@ -209,6 +209,26 @@ def _stage_file(state_dir: str, data: bytes) -> str:
     return path
 
 
+async def _release_after_read(
+    read_task: asyncio.Future[Any],
+    permit_cm: contextlib.AbstractAsyncContextManager[None],
+) -> None:
+    """Release one transfer permit only after its stalled read stops.
+
+    ``wait_for`` cancellation does not stop an already-running worker, so
+    the deadline error returns immediately while this reaper keeps the
+    permit held until the actual read finishes. The concurrency limit
+    therefore still counts the read that is still running, and no
+    replacement read can start in its place.
+    """
+    try:
+        await read_task
+    except Exception:  # nosec B110 - the stalled result is discarded
+        pass
+    finally:
+        await permit_cm.__aexit__(None, None, None)
+
+
 def _discard_file(path: str) -> None:
     with contextlib.suppress(OSError):
         os.unlink(path)
@@ -267,6 +287,10 @@ class ChatmailAdapter(AdapterContract):
         # history of a pending item is real. Entries clear when the item
         # completes or turns terminal.
         self._download_failures: dict[tuple[int, int], int] = {}
+        # Reapers that keep a transfer permit held while a stalled blob
+        # read drains past its deadline. Strong references only: asyncio
+        # keeps weak ones and would drop a running task.
+        self._stalled_transfers: set[asyncio.Task[None]] = set()
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -423,20 +447,43 @@ class ChatmailAdapter(AdapterContract):
         declared = descriptor.size_bytes
         if type(declared) is int and declared > cap:
             return attachment_unavailable(event, "oversized"), None
+        permit_cm = seam.permits.acquire()
+        held = False
         try:
-            async with seam.permits.acquire():
+            await permit_cm.__aenter__()
+            held = True
+            read_task = asyncio.ensure_future(
+                asyncio.to_thread(
+                    self._read_attachment_bytes, snapshot.get("file"), cap
+                )
+            )
+            try:
                 data = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self._read_attachment_bytes, snapshot.get("file"), cap
-                    ),
+                    asyncio.shield(read_task),
                     seam.policy.transfer_timeout_seconds,
                 )
-        except AttachmentTransferPermitTimeoutError:
-            raise
-        except TimeoutError:
-            raise RuntimeError(
-                "Chatmail attachment transfer exceeded the deadline"
-            ) from None
+            except TimeoutError:
+                # The deadline cancels the waiter, not the worker thread.
+                # Transfer the held permit to a reaper that releases it only
+                # once the actual read stops: the concurrency limit keeps
+                # counting the stalled read and no replacement read starts
+                # while it is still active.
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise RuntimeError(
+                    "Chatmail attachment transfer exceeded the deadline"
+                ) from None
+            except asyncio.CancelledError:
+                # A shutdown cancellation also leaves the shielded worker
+                # running: hand it the permit exactly as on deadline so the
+                # concurrency limit keeps counting the active read across
+                # an adapter restart, then propagate the cancellation.
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                raise
+        finally:
+            if held:
+                await permit_cm.__aexit__(None, None, None)
         if data is None:
             return attachment_unavailable(event, "oversized"), None
         if data is _MISSING_BLOB:
@@ -445,6 +492,14 @@ class ChatmailAdapter(AdapterContract):
             data=data,
             declared_size=declared if type(declared) is int else None,
         )
+
+    def _reap_after_read(
+        self, read_task: asyncio.Future[Any], permit_cm: Any
+    ) -> None:
+        """Hand one held permit to a reaper until the actual read stops."""
+        reaper = asyncio.ensure_future(_release_after_read(read_task, permit_cm))
+        reaper.add_done_callback(self._stalled_transfers.discard)
+        self._stalled_transfers.add(reaper)
 
     @staticmethod
     def _pending_descriptor(event: Any) -> AttachmentDescriptor | None:

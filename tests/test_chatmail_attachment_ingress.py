@@ -5,6 +5,8 @@ Media snapshots follow the pinned RPC client's message shape: ``viewType``,
 and ``fileName``. Every test here is SDK-free.
 """
 
+import asyncio
+import threading
 import time
 
 import pytest
@@ -15,6 +17,7 @@ from medre.core.events.attachments import (
     attachment_descriptor_from_event_payload,
     declared_descriptor_from_event_payload,
 )
+from medre.core.ingress import AttachmentTransferPermitTimeoutError
 
 from medre.adapters.chatmail.adapter import DOWNLOAD_ATTEMPT_BUDGET, ChatmailAdapter
 from medre.adapters.chatmail.codec import MEDIA_VIEW_TYPES
@@ -486,7 +489,8 @@ async def test_transfer_deadline_bounds_the_native_read(
     config, context, media_blob, monkeypatch
 ):
     ctx, _ = context
-    ctx.attachments = make_seam(timeout=0.05)
+    seam = make_seam(timeout=0.05)
+    ctx.attachments = seam
     session = NativeSession(config)
     adapter = started(config, ctx, session)
 
@@ -498,9 +502,73 @@ async def test_transfer_deadline_bounds_the_native_read(
     await adapter.start(ctx)
     try:
         session.messages[21] = media_snapshot(21, file=str(media_blob))
+        start = time.monotonic()
         with pytest.raises(RuntimeError):
             await adapter._scan_chat(10)
+        # The configured deadline surfaces well below the simulated
+        # one-second read; shutdown is excluded from the measurement.
+        assert time.monotonic() - start < 0.5
         assert adapter._cursors[10] < 21
+        # The stalled read keeps its permit until the actual read stops:
+        # a replacement transfer cannot start in its place.
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                async with seam.permits.acquire():
+                    break
+            except AttachmentTransferPermitTimeoutError:
+                # A permit that never returns is a leak the loop must
+                # report, not spin on forever.
+                assert time.monotonic() < deadline, (
+                    "the reaper never released the transfer permit"
+                )
+                await asyncio.sleep(0.05)
+    finally:
+        await adapter.stop()
+
+
+async def test_shutdown_cancellation_keeps_the_read_permit(
+    config, context, media_blob, monkeypatch
+):
+    """A cancelled wait hands the permit to the reaper like a deadline."""
+    ctx, _ = context
+    seam = make_seam(timeout=5.0)
+    ctx.attachments = seam
+    session = NativeSession(config)
+    adapter = started(config, ctx, session)
+
+    release = threading.Event()
+
+    def slow_read(path, cap):
+        release.wait(5.0)
+        with open(path, "rb") as handle:
+            return handle.read(cap + 1)
+
+    monkeypatch.setattr(adapter, "_read_attachment_bytes", slow_read)
+    await adapter.start(ctx)
+    try:
+        session.messages[21] = media_snapshot(21, file=str(media_blob))
+        scan = asyncio.ensure_future(adapter._scan_chat(10))
+        await asyncio.sleep(0.2)
+        scan.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await scan
+        # The shielded read keeps running, and its permit keeps counting.
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                async with seam.permits.acquire():
+                    break
+            except AttachmentTransferPermitTimeoutError:
+                assert time.monotonic() < deadline, "permit leaked after cancel"
+                await asyncio.sleep(0.05)
     finally:
         await adapter.stop()
 
