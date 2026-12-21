@@ -45,6 +45,9 @@ async def test_native_group_ingress_and_deferred_smtp_handoff(tmp_path):
         account_id=settings["bot_account_id"],
         chats=(bot_chat,),
         state_dir=str(tmp_path),
+        # Same-transport defaults show only the sender in the body. Exercise
+        # both attribution fields independently of that default.
+        relay_prefix="[{origin_label}] {sender}: ",
         poll_interval_seconds=0.2,
     )
     peer_config = ChatmailConfig(
@@ -206,9 +209,12 @@ async def test_native_group_ingress_and_deferred_smtp_handoff(tmp_path):
                 source_origin_label="Reply qualification",
             ),
         )
-        assert "Reply qualification" in reply_result.payload["text"]
-        assert reply_result.payload["override_sender_name"].endswith(
-            " [Reply qualification]"
+        sender = event.metadata.native.data["chatmail"]["sender_label"]
+        assert reply_result.payload["text"] == (
+            f"[Reply qualification] {sender}: {nonce} reply"
+        )
+        assert reply_result.payload["override_sender_name"] == (
+            f"{sender} [Reply qualification]"
         )
         assert reply_result.payload["reply_native_ref"] == (
             event.source_native_ref.native_message_id
