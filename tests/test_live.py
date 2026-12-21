@@ -11,11 +11,13 @@ from uuid import uuid4
 
 import msgspec
 import pytest
+from attachment_seam import RetainedContent, make_seam
 from conftest import wait_until
 from medre.core.contracts.adapter import AdapterContext
 from medre.core.contracts.delivery import DeferredHandoffCompleted
 from medre.core.events.canonical import EventRelation, RelationTargetFact
 from medre.core.events.delivery import DeliveryAttemptProvenance
+from medre.core.ingress import AttachmentLimits
 from medre.core.rendering.renderer import RenderingContext
 
 from medre.adapters.chatmail.adapter import ChatmailAdapter
@@ -24,6 +26,10 @@ from medre.adapters.chatmail.renderer import ChatmailRenderer
 from medre.adapters.chatmail.session import ChatmailSession
 
 pytestmark = [pytest.mark.live, pytest.mark.timeout(90)]
+#: Real-profile media transfers ride the same runtime seam budgets offline
+#: reads use; the deadline bounds one blob read or load, never the native
+#: download itself.
+ATTACHMENT_TRANSFER_TIMEOUT_SECONDS = 30.0
 
 
 async def test_native_group_ingress_and_deferred_smtp_handoff(tmp_path):
@@ -78,6 +84,13 @@ async def test_native_group_ingress_and_deferred_smtp_handoff(tmp_path):
         checkpoints[stream] = SimpleNamespace(cursor=cursor, metadata_json=metadata)
 
     nonce = f"MEDRE Chatmail {uuid4().hex}"
+    attachments = make_seam(
+        content=RetainedContent(),
+        max_attachment_bytes=AttachmentLimits().max_attachment_bytes,
+        timeout=ATTACHMENT_TRANSFER_TIMEOUT_SECONDS,
+        max_concurrent=2,
+        acquire_timeout=5.0,
+    )
     try:
         await peer.start()
         for account, conversation in ((peer_config.account_id, peer_chat),):
@@ -97,6 +110,7 @@ async def test_native_group_ingress_and_deferred_smtp_handoff(tmp_path):
                 load_checkpoint=load,
                 commit_checkpoint=commit,
                 report_delivery_feedback=feedback.put,
+                attachments=attachments,
             )
         )
         original_id = await peer.call(
