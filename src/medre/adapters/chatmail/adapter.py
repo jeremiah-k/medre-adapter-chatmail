@@ -511,9 +511,7 @@ class ChatmailAdapter(AdapterContract):
             declared_size=declared if type(declared) is int else None,
         )
 
-    def _reap_after_read(
-        self, read_task: asyncio.Future[Any], permit_cm: Any
-    ) -> None:
+    def _reap_after_read(self, read_task: asyncio.Future[Any], permit_cm: Any) -> None:
         """Hand one held permit to a reaper until the actual read stops."""
         reaper = asyncio.ensure_future(_release_after_read(read_task, permit_cm))
         reaper.add_done_callback(self._stalled_transfers.discard)

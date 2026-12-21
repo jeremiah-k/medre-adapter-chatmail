@@ -354,9 +354,7 @@ async def test_flush_cancel_still_discards_the_eventual_staging_file(
         await adapter.stop()
 
 
-async def test_flush_reads_journaled_bytes_under_the_transfer_permit(
-    config, context
-):
+async def test_flush_reads_journaled_bytes_under_the_transfer_permit(config, context):
     """The full-blob journal read re-enters the runtime concurrency gate."""
     ctx, _ = context
     content = StubContent({("event", FILE_REF): PHOTO_BYTES})
@@ -385,9 +383,7 @@ async def test_flush_reads_journaled_bytes_under_the_transfer_permit(
         await adapter.stop()
 
 
-async def test_flush_bounds_a_stalled_staging_cleanup(
-    config, context, monkeypatch
-):
+async def test_flush_bounds_a_stalled_staging_cleanup(config, context, monkeypatch):
     """A stalled staging write cannot hold the cancelled flush forever."""
     import medre.adapters.chatmail.adapter as boundary
 

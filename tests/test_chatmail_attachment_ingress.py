@@ -522,9 +522,9 @@ async def test_transfer_deadline_bounds_the_native_read(
             except AttachmentTransferPermitTimeoutError:
                 # A permit that never returns is a leak the loop must
                 # report, not spin on forever.
-                assert time.monotonic() < deadline, (
-                    "the reaper never released the transfer permit"
-                )
+                assert (
+                    time.monotonic() < deadline
+                ), "the reaper never released the transfer permit"
                 await asyncio.sleep(0.05)
     finally:
         await adapter.stop()
