@@ -212,9 +212,14 @@ async def _routed_send(
         attempt_number=1,
         source="live",
     )
+    # Source identity contract: the rendered event keeps the admitted
+    # source event_id — production never swaps it. Core binds
+    # DeliveryAttemptProvenance.event_id to event.event_id with the outbox
+    # identity in the provenance mirror fields (target_delivery.py),
+    # and RenderingResult's invariant refuses any other pairing while
+    # unifying outbox_id/delivery_plan_id from the provenance.
     rendered_event = msgspec.structs.replace(
         event,
-        event_id=outbox_id,
         payload={"text": text},
         relations=relations,
     )
