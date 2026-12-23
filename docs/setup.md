@@ -5,7 +5,9 @@ official Python RPC client and native Chatmail core. Use a dedicated account
 and private profile for each adapter instance. The README's
 [Set up a profile](../README.md#set-up-a-profile) journey walks the same
 provisioning commands stage by stage with per-stage evidence notes; this page
-is the full setup, options, and troubleshooting reference.
+is the full setup, options, and troubleshooting reference. Complete bridge
+files pairing Chatmail with the mesh, off-grid, and privacy transports are
+collected in the [bridge configuration examples](../examples/README.md).
 
 ## Before you begin
 

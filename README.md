@@ -2,7 +2,9 @@
 
 The Chatmail adapter for [MEDRE](https://github.com/jeremiah-k/medre).
 
-Use the [Chatmail setup guide](docs/setup.md) for the setup and verification sequence.
+Use the [Chatmail setup guide](docs/setup.md) for the setup and verification
+sequence, and the [bridge configuration examples](examples/README.md) for
+ready-made bridge files pairing Chatmail with the other transports.
 
 ## Install
 
