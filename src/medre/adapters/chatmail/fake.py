@@ -74,7 +74,7 @@ class FakeChatmailAdapter(ChatmailAdapter):
             self.adapter_id,
             self.platform,
             self.role,
-            "0.4.0",
+            "0.4.2",
             self._capabilities,
             health="healthy" if self._started else "unknown",
         )
